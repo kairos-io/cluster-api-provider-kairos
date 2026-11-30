@@ -74,6 +74,7 @@ Management-cluster support is the Cluster API v1.13 band, v1.32-v1.36 (v1.30 and
 - [High-Availability control planes](docs/HIGH_AVAILABILITY.md) — VIP configuration, worked samples, and etcd day-2 behavior.
 - [Kubeadm workers](docs/KUBEADM_WORKERS.md) — join Kairos workers to a Kamaji or `KubeadmControlPlane` control plane.
 - [Upgrade guide](docs/UPGRADING.md) — upgrade procedures and breaking-change migration steps.
+- [Moving a cluster](docs/MIGRATION.md) — `clusterctl move` to another management cluster, and the Secrets you must create there yourself.
 - [API Reference](docs/API_REFERENCE.md) — CRD reference.
 - [Testing](docs/TESTING.md) — how to run tests.
 
