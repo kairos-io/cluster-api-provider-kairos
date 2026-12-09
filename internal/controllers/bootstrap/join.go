@@ -19,12 +19,15 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bootstrapv1beta2 "github.com/kairos-io/cluster-api-provider-kairos/api/bootstrap/v1beta2"
+	"github.com/kairos-io/cluster-api-provider-kairos/internal/k0sjointoken"
 )
 
 // JoinMaterialSource resolves what one distribution needs to join a WORKER to an
@@ -142,7 +145,26 @@ func (s k0sJoinSource) WorkerJoin(ctx context.Context, req JoinRequest) (WorkerJ
 	if token == "" {
 		return WorkerJoinMaterial{}, fmt.Errorf("worker token is required for worker nodes: either WorkerTokenSecretRef, WorkerToken, TokenSecretRef, or Token must be set")
 	}
-	return WorkerJoinMaterial{Token: token}, nil
+	return WorkerJoinMaterial{Token: k0sWorkerTokenForEndpoint(token, req.Cluster)}, nil
+}
+
+// k0sWorkerTokenForEndpoint points the server of a k0s worker token at the
+// cluster's control-plane endpoint. `k0s token create` writes the address of
+// the controller that ran it, which on an HA control plane is one member and
+// not the virtual IP, so the worker would depend on that member staying up.
+// The cluster CA in the token covers the endpoint, which is in api.sans. A
+// token is returned as it is when the endpoint is not set yet or the token is
+// not one this can read; k0s reports a bad token on the node, as before.
+func k0sWorkerTokenForEndpoint(token string, cluster *clusterv1.Cluster) string {
+	if cluster == nil || !cluster.Spec.ControlPlaneEndpoint.IsValid() {
+		return token
+	}
+	ep := cluster.Spec.ControlPlaneEndpoint
+	rewritten, err := k0sjointoken.SetServerHost(token, net.JoinHostPort(ep.Host, strconv.Itoa(int(ep.Port))))
+	if err != nil {
+		return token
+	}
+	return rewritten
 }
 
 // k3sJoinSource is the built-in k3s worker join source over a client.Reader. A
