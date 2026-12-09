@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -102,6 +103,19 @@ func renderedK0sWorkerToken(t *testing.T, cloudConfig string) *clientcmdapi.Conf
 	return nil
 }
 
+// controlPlaneKC is a control-plane KairosConfig of charCluster, labelled the
+// way the KairosControlPlane labels the ones it creates.
+func controlPlaneKC(name string, role bootstrapv1beta2.ControlPlaneRole) *bootstrapv1beta2.KairosConfig {
+	return &bootstrapv1beta2.KairosConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Labels:    map[string]string{clusterv1.ClusterNameLabel: "test-cluster", clusterv1.MachineControlPlaneLabel: ""},
+		},
+		Spec: bootstrapv1beta2.KairosConfigSpec{Role: "control-plane", Distribution: "k0s", ControlPlaneRole: role},
+	}
+}
+
 func TestGenerateCloudConfig_K0sWorkerTokenPointsAtControlPlaneEndpoint(t *testing.T) {
 	scheme := charScheme(t)
 	minted := encodeK0sWorkerToken(t, "https://10.0.0.7:6443")
@@ -118,7 +132,9 @@ func TestGenerateCloudConfig_K0sWorkerTokenPointsAtControlPlaneEndpoint(t *testi
 				ObjectMeta: metav1.ObjectMeta{Name: "k0s-worker-token", Namespace: "default"},
 				Data:       map[string][]byte{"token": []byte(minted)},
 			}
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret,
+				controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit),
+				controlPlaneKC("cp-1", bootstrapv1beta2.ControlPlaneRoleJoin)).Build()
 			r := &KairosConfigReconciler{Client: c, Scheme: scheme}
 
 			out, err := r.generateCloudConfig(context.Background(), log.Log, workerKC("k0s", mutate), charMachine("VSphereMachine", ""), charCluster(true))
@@ -142,6 +158,52 @@ func TestGenerateCloudConfig_K0sWorkerTokenUnchangedWithoutEndpoint(t *testing.T
 	out, err := r.generateCloudConfig(context.Background(), log.Log, kc, charMachine("VSphereMachine", ""), charCluster(false))
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(out).To(ContainSubstring(minted))
+}
+
+func TestGenerateCloudConfig_K0sWorkerTokenUnchangedOnSingleControlPlane(t *testing.T) {
+	g := NewWithT(t)
+	scheme := charScheme(t)
+	minted := encodeK0sWorkerToken(t, "https://10.0.0.7:6443")
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)).Build()
+	r := &KairosConfigReconciler{Client: c, Scheme: scheme}
+
+	kc := workerKC("k0s", func(s *bootstrapv1beta2.KairosConfigSpec) { s.WorkerToken = minted })
+	out, err := r.generateCloudConfig(context.Background(), log.Log, kc, charMachine("VSphereMachine", ""), charCluster(true))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(out).To(ContainSubstring(minted))
+}
+
+func TestK0sEndpointInAPISANs(t *testing.T) {
+	scheme := charScheme(t)
+	otherCluster := controlPlaneKC("other-cp-0", bootstrapv1beta2.ControlPlaneRoleInit)
+	otherCluster.Labels[clusterv1.ClusterNameLabel] = "other-cluster"
+
+	tests := []struct {
+		name    string
+		objects []client.Object
+		machine *clusterv1.Machine
+		cluster *clusterv1.Cluster
+		want    bool
+	}{
+		{name: "HA init member", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: true},
+		{name: "HA join member", objects: []client.Object{controlPlaneKC("cp-1", bootstrapv1beta2.ControlPlaneRoleJoin)}, machine: charMachine("Metal3Machine", ""), cluster: charCluster(true), want: true},
+		{name: "single control plane", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
+		{name: "HA member of another cluster", objects: []client.Object{otherCluster}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
+		{name: "no control-plane KairosConfig", machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
+		{name: "KubeVirt LoadBalancer endpoint", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: charMachine("KubevirtMachine", ""), cluster: charCluster(true), want: true},
+		{name: "endpoint not set", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(false), want: false},
+		{name: "no cluster", machine: charMachine("KubevirtMachine", ""), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
+			got, err := k0sEndpointInAPISANs(context.Background(), c, JoinRequest{Machine: tt.machine, Cluster: tt.cluster})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got).To(Equal(tt.want))
+		})
+	}
 }
 
 func TestK0sWorkerTokenForEndpoint(t *testing.T) {

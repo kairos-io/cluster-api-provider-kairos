@@ -145,16 +145,56 @@ func (s k0sJoinSource) WorkerJoin(ctx context.Context, req JoinRequest) (WorkerJ
 	if token == "" {
 		return WorkerJoinMaterial{}, fmt.Errorf("worker token is required for worker nodes: either WorkerTokenSecretRef, WorkerToken, TokenSecretRef, or Token must be set")
 	}
+	inSANs, err := k0sEndpointInAPISANs(ctx, s.c, req)
+	if err != nil {
+		return WorkerJoinMaterial{}, err
+	}
+	if !inSANs {
+		return WorkerJoinMaterial{Token: token}, nil
+	}
 	return WorkerJoinMaterial{Token: k0sWorkerTokenForEndpoint(token, req.Cluster)}, nil
+}
+
+// k0sEndpointInAPISANs reports whether the k0s control plane of req.Cluster
+// serves a certificate that covers the cluster's control-plane endpoint. The
+// KubeVirt template adds the LoadBalancer endpoint to api.sans on every
+// control-plane node. The generic template adds it only on HA members (init or
+// join), so a single control plane is answered from the cluster's
+// control-plane KairosConfigs. A failed list is not-ready, so the worker is
+// rendered later instead of with a token chosen on a guess.
+func k0sEndpointInAPISANs(ctx context.Context, c client.Reader, req JoinRequest) (bool, error) {
+	if req.Cluster == nil || !req.Cluster.Spec.ControlPlaneEndpoint.IsValid() {
+		return false, nil
+	}
+	if isKubevirtMachine(req.Machine) {
+		return true, nil
+	}
+	kcList := &bootstrapv1beta2.KairosConfigList{}
+	if err := c.List(ctx, kcList, client.InNamespace(req.Cluster.Namespace),
+		client.MatchingLabels{clusterv1.ClusterNameLabel: req.Cluster.Name}); err != nil {
+		return false, fmt.Errorf("list control-plane KairosConfigs: %v: %w", err, errTokenNotReady)
+	}
+	for i := range kcList.Items {
+		kc := &kcList.Items[i]
+		if kc.Spec.Role != "control-plane" {
+			continue
+		}
+		switch kc.Spec.ControlPlaneRole {
+		case bootstrapv1beta2.ControlPlaneRoleInit, bootstrapv1beta2.ControlPlaneRoleJoin:
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // k0sWorkerTokenForEndpoint points the server of a k0s worker token at the
 // cluster's control-plane endpoint. `k0s token create` writes the address of
 // the controller that ran it, which on an HA control plane is one member and
 // not the virtual IP, so the worker would depend on that member staying up.
-// The cluster CA in the token covers the endpoint, which is in api.sans. A
-// token is returned as it is when the endpoint is not set yet or the token is
-// not one this can read; k0s reports a bad token on the node, as before.
+// Callers use it only where the endpoint is in api.sans, so the cluster CA in
+// the token covers it. A token is returned as it is when the endpoint is not
+// set yet or the token is not one this can read; k0s reports a bad token on
+// the node, as before.
 func k0sWorkerTokenForEndpoint(token string, cluster *clusterv1.Cluster) string {
 	if cluster == nil || !cluster.Spec.ControlPlaneEndpoint.IsValid() {
 		return token
