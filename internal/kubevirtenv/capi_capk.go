@@ -95,6 +95,25 @@ func clusterctlInitArgs(kubeconfig, capiVersion, infra string, needCAPI, needCAP
 	return args
 }
 
+// clusterctlInitEnv is the environment for `clusterctl init`: base, with Cluster
+// API's ClusterTopology feature gate turned on.
+//
+// The gate is still Alpha and off by default in Cluster API v1.13, and without
+// it the topology controller never runs, so a Cluster created from a ClusterClass
+// is accepted and then never reconciled. The e2e suite drives a ClusterClass
+// (kairos-io/kairos#6293), so the management cluster it builds must have it on.
+// clusterctl reads it as a template variable of the core provider's components,
+// which is why it only takes effect when core is installed by this init: a
+// cluster that already carries Cluster API keeps whatever it was installed with.
+//
+// It is appended last, and os/exec keeps the last value of a duplicated key, so
+// a CLUSTER_TOPOLOGY=false inherited from the caller cannot switch it back off.
+func clusterctlInitEnv(base []string) []string {
+	out := make([]string, 0, len(base)+1)
+	out = append(out, base...)
+	return append(out, "CLUSTER_TOPOLOGY=true")
+}
+
 // InstallCAPIAndCAPK runs one `clusterctl init` for Cluster API core, the kubeadm
 // bootstrap and control-plane providers, and the KubeVirt infrastructure provider.
 // Whichever of the two is already installed is skipped; if both are, it is a no-op.
@@ -126,7 +145,7 @@ func (e *Environment) InstallCAPIAndCAPK(ctx context.Context) error {
 
 	args := clusterctlInitArgs(e.KubeconfigPath(), e.CAPIVersion, infra, needCAPI, needCAPK)
 	cmd := exec.CommandContext(ctx, e.clusterctlBin(), args...)
-	cmd.Env = e.clusterctlEnv()
+	cmd.Env = clusterctlInitEnv(e.clusterctlEnv())
 	stdout, stderr := e.execOut()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

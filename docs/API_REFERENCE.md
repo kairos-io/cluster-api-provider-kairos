@@ -768,7 +768,11 @@ Warning events are not conditions and are not retained for long; read them with 
 **API Version:** `v1beta2`
 **Kind:** `KairosControlPlaneTemplate`
 
-`KairosControlPlaneTemplate` is a template for creating `KairosControlPlane` resources, for use with ClusterClass. A topology-managed control plane needs `machineTemplate.spec.infrastructureRef` rather than the deprecated `machineTemplate.infrastructureRef`, because that is the only location Cluster API's topology controller writes; see the `machineTemplate` fields above. No sample ships a ClusterClass yet.
+`KairosControlPlaneTemplate` is a template for creating `KairosControlPlane` resources, for use with ClusterClass. A topology-managed control plane needs `machineTemplate.spec.infrastructureRef` rather than the deprecated `machineTemplate.infrastructureRef`, because that is the only location Cluster API's topology controller writes; see the `machineTemplate` fields above. No sample ships a ClusterClass yet; the end-to-end suite builds one on KubeVirt (`test/e2e/clusterclass.go`).
+
+Cluster API runs its topology controller only with the `ClusterTopology` feature gate on, which is still off by default in Cluster API v1.13. Without it a Cluster created from a ClusterClass is accepted and then never reconciled. Turn it on when you install Cluster API, for example with `CLUSTER_TOPOLOGY=true clusterctl init ...`.
+
+The template's `spec.template.spec.version` is required by the schema, but the generated control plane gets the Cluster's `spec.topology.version` instead. Set it to any valid version.
 
 Two limits are worth knowing before building one. A ClusterClass has no control-plane bootstrap template, so every cluster created from one shares a single `KairosConfigTemplate`; the per-cluster lever is a patch on the generated control plane's `spec.kairosConfigTemplate.name`. And `spec.machineTemplate.spec.taints`, `spec.machineTemplate.spec.readinessGates`, the `spec.machineTemplate.spec.deletion` timeouts and `spec.rollout.after` are part of the v1beta2 contract but are not declared here, so a topology that sets them has them silently pruned; use `machineTemplate.nodeDrainTimeout` for a drain deadline. `spec.replicas` must be odd for an HA control plane, so a topology asking for two control-plane replicas is rejected and surfaces as `TopologyReconciled=False`.
 
