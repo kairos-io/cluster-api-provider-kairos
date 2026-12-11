@@ -4,12 +4,32 @@ resources:
 - bases/controlplane.cluster.x-k8s.io_kairoscontrolplanes.yaml
 - bases/controlplane.cluster.x-k8s.io_kairoscontrolplanetemplates.yaml
 
-# CAPI contract labels: advertise that our served storage version (v1beta2)
-# satisfies both the v1beta1 and v1beta2 contract — older CAPI controllers
-# key off /v1beta1, newer ones off /v1beta2, so both labels point at v1beta2.
-# includeSelectors:false keeps these off any selector fields.
+# CAPI contract label: our served storage version (v1beta2) satisfies the
+# v1beta2 contract, which is what config/clusterctl/metadata.yaml declares for
+# every release series.
+#
+# There must be EXACTLY ONE cluster.x-k8s.io/* label. This used to also carry
+# `cluster.x-k8s.io/v1beta1: v1beta2`, on the reasoning that older CAPI
+# controllers key off /v1beta1 and newer ones off /v1beta2. Two labels whose
+# value is the same API version make the contract ambiguous:
+# contract.GetContractVersionForVersion ranges over the CRD's label map and
+# returns on the first key whose value matches the object's version, so with
+# both present the answer is whichever key Go's randomised map iteration hits
+# first. The topology (ClusterClass) controller resolves the contract that way
+# five times per reconcile, so a read could take the v1beta1 path while the
+# write in the same reconcile took the v1beta2 path. Every other core
+# controller uses contract.GetContractVersion, which reverse-sorts the
+# compatible contract list and so always answered v1beta2 — which is why the
+# ambiguity was invisible outside ClusterClass and `clusterctl describe
+# --show-templates`.
+#
+# Do not add a second one. Dropping /v1beta1 means a CAPI core older than
+# v1.11 cannot resolve our references from the flat manifest; our floor is
+# v1.13.4 (README, config/clusterctl/metadata.yaml), so nothing we support is
+# affected.
+#
+# includeSelectors:false keeps the label off any selector fields.
 labels:
   - includeSelectors: false
     pairs:
-      cluster.x-k8s.io/v1beta1: v1beta2
       cluster.x-k8s.io/v1beta2: v1beta2
