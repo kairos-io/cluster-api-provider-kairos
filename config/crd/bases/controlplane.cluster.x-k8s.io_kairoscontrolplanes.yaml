@@ -64,7 +64,24 @@ spec:
           metadata:
             type: object
           spec:
-            description: KairosControlPlaneSpec defines the desired state of KairosControlPlane
+            description: |-
+              Spec is the desired state of the KairosControlPlane.
+
+              A KairosControlPlane must reference an infrastructure machine template,
+              through either machineTemplate.spec.infrastructureRef (the v1beta2
+              contract's location, and the only one a ClusterClass can drive) or the
+              deprecated machineTemplate.infrastructureRef. The rule is "at least one",
+              not "exactly one": a KairosControlPlane generated from a
+              KairosControlPlaneTemplate that carries a legacy reference has both, as
+              the topology controller writes the new path and never clears the legacy
+              one it copied, so rejecting both-set would make that first apply fail
+              permanently.
+
+              The rule lives here rather than on KairosControlPlaneMachineTemplate
+              because KairosControlPlaneTemplate reuses KairosControlPlaneSpec, and on
+              a template no reference at all is the correct state: the topology
+              controller supplies it. This is the same kind-scoping device KD-88 used
+              for the KairosConfig identity rules.
             properties:
               distribution:
                 description: |-
@@ -180,12 +197,24 @@ spec:
                       Metal3MachineTemplate, KairosFleetMachineTemplate, or any other
                       CAPI-conformant infrastructure provider's own template kind).
 
+                      DEPRECATED. This is the v1beta1 contract's location for the reference.
+                      Set spec.machineTemplate.spec.infrastructureRef instead; it is read in
+                      preference to this field, and it is the only one Cluster API's topology
+                      controller writes, so a ClusterClass cannot use this one. The field is
+                      kept for existing objects and for the `clusterctl generate cluster`
+                      templates that set it, and will be removed no earlier than Cluster API's
+                      own removal of v1beta1-contract compatibility.
+
                       If Namespace is omitted, it defaults to this KairosControlPlane's own
                       namespace at reconcile time, matching the CAPI convention that
                       `clusterctl generate cluster` templates rely on. The KairosControlPlane
-                      spec itself is not mutated by this default.
+                      spec itself is not mutated by this default. The replacement field carries
+                      no namespace at all, so it is same-namespace by construction.
 
-                      Contract: ControlPlane MUST reference an infrastructure template.
+                      Contract: ControlPlane MUST reference an infrastructure template. At
+                      least one of this field and spec.machineTemplate.spec.infrastructureRef
+                      must be set on a KairosControlPlane; a KairosControlPlaneTemplate may set
+                      neither, because the topology controller supplies the reference.
                     properties:
                       apiVersion:
                         description: API version of the referent.
@@ -234,6 +263,9 @@ spec:
                       object: CAPI v1beta2's ObjectMeta type carries MinProperties=1, so a
                       rendered empty `metadata: {}` (which a value-type field with omitempty does
                       NOT omit) fails admission on controller writeback (ADR 0006).
+
+                      This stays at spec.machineTemplate.metadata in the v1beta2 contract: it is
+                      NOT one of the fields that moved under spec.machineTemplate.spec.
                     minProperties: 1
                     properties:
                       annotations:
@@ -264,8 +296,71 @@ spec:
                       where Cluster API reads the deadline from, so the value is truncated to
                       whole seconds. Unset keeps CAPI's default of draining with no deadline.
                     type: string
-                required:
-                - infrastructureRef
+                  spec:
+                    description: |-
+                      Spec carries the fields Cluster API's v1beta2 contract places under
+                      spec.machineTemplate.spec. It exists so that a ClusterClass can drive a
+                      KairosControlPlane: for a control plane on the v1beta2 contract, the
+                      topology controller writes the machine infrastructure reference to
+                      spec.machineTemplate.spec.infrastructureRef and nowhere else.
+
+                      A value type with omitzero rather than a pointer, so an unset value is
+                      omitted instead of serialised as an empty object (ADR 0006: CAPI
+                      v1beta2's ObjectMeta carries MinProperties=1, and a rendered `{}` fails
+                      admission on controller writeback).
+                    properties:
+                      infrastructureRef:
+                        description: |-
+                          InfrastructureRef is a reference to a <Kind>MachineTemplate that provides
+                          infrastructure for each control-plane Machine, in the v1beta2 contract's
+                          own reference form: apiGroup, kind and name, with the version resolved
+                          from the referenced CRD's contract labels.
+
+                          This is the field Cluster API's topology controller writes for a control
+                          plane on the v1beta2 contract, so it is the one a ClusterClass drives. It
+                          is read in preference to the deprecated
+                          spec.machineTemplate.infrastructureRef.
+
+                          It carries no namespace. The referenced template is always in this
+                          KairosControlPlane's own namespace, which is what the deprecated field's
+                          namespace defaulting and cross-namespace refusal amounted to.
+
+                          The type's own three subfields are required with MinLength=1 upstream, so
+                          this object is absent-or-complete: a partially filled reference is
+                          rejected by the schema rather than reaching the controller.
+                        properties:
+                          apiGroup:
+                            description: |-
+                              apiGroup is the group of the resource being referenced.
+                              apiGroup must be fully qualified domain name.
+                              The corresponding version for this reference will be looked up from the contract
+                              labels of the corresponding CRD of the resource being referenced.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                          kind:
+                            description: |-
+                              kind of the resource being referenced.
+                              kind must consist of alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-zA-Z]([-a-zA-Z0-9]*[a-zA-Z0-9])?$
+                            type: string
+                          name:
+                            description: |-
+                              name of the resource being referenced.
+                              name must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - apiGroup
+                        - kind
+                        - name
+                        type: object
+                    type: object
                 type: object
               replicas:
                 default: 1
@@ -450,6 +545,14 @@ spec:
             - machineTemplate
             - version
             type: object
+            x-kubernetes-validations:
+            - fieldPath: .machineTemplate
+              message: machineTemplate.spec.infrastructureRef is required (machineTemplate.infrastructureRef
+                is deprecated but still accepted)
+              reason: FieldValueRequired
+              rule: has(self.machineTemplate.spec) || (has(self.machineTemplate.infrastructureRef)
+                && has(self.machineTemplate.infrastructureRef.name) && self.machineTemplate.infrastructureRef.name
+                != '')
           status:
             description: |-
               KairosControlPlaneStatus defines the observed state of KairosControlPlane

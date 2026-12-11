@@ -1256,24 +1256,39 @@ func (r *KairosControlPlaneReconciler) createControlPlaneMachineNamed(ctx contex
 }
 
 func (r *KairosControlPlaneReconciler) createInfrastructureMachine(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, cluster *clusterv1.Cluster, machineName string) (client.Object, error) {
-	infraRef := kcp.Spec.MachineTemplate.InfrastructureRef
+	infraRef := kcp.Spec.MachineTemplate.ResolvedInfrastructureRef()
 
-	// CAPI convention: a reference that omits the namespace resolves in the
-	// owner's namespace. clusterctl cluster templates routinely rely on this
-	// and leave it unset — the Kairos fleet provider's cluster-template.yaml
-	// does. Passing an empty namespace straight through makes the template
-	// lookup fail with "an empty namespace may not be set when a resource name
-	// is provided", which surfaces only as a failed control-plane machine.
-	// infraRef is a value copy, so this does not mutate the KCP spec.
-	if infraRef.Namespace == "" {
-		infraRef.Namespace = kcp.Namespace
+	// The namespace handling below is legacy-only, and that is not a
+	// regression. The v1beta2 contract's reference form carries no namespace at
+	// all, so a reference through machineTemplate.spec.infrastructureRef is in
+	// this KairosControlPlane's own namespace by construction and there is
+	// nothing to default or to refuse.
+	if infraRef.FromLegacyField {
+		// CAPI convention: a reference that omits the namespace resolves in the
+		// owner's namespace. clusterctl cluster templates routinely rely on this
+		// and leave it unset — the Kairos fleet provider's cluster-template.yaml
+		// does. Passing an empty namespace straight through makes the template
+		// lookup fail with "an empty namespace may not be set when a resource name
+		// is provided", which surfaces only as a failed control-plane machine.
+		// infraRef is a value copy, so this does not mutate the KCP spec.
+		if infraRef.Namespace == "" {
+			infraRef.Namespace = kcp.Namespace
+		}
+		// A template in another namespace is refused here as well as at admission,
+		// in case the webhook was not in the path: cloning it would copy another
+		// namespace's machine template into this cluster.
+		if infraRef.Namespace != kcp.Namespace {
+			return nil, fmt.Errorf("machineTemplate.infrastructureRef names namespace %q: cross-namespace references are not allowed, the template must be in namespace %q",
+				infraRef.Namespace, kcp.Namespace)
+		}
 	}
-	// A template in another namespace is refused here as well as at admission,
-	// in case the webhook was not in the path: cloning it would copy another
-	// namespace's machine template into this cluster.
-	if infraRef.Namespace != kcp.Namespace {
-		return nil, fmt.Errorf("machineTemplate.infrastructureRef names namespace %q: cross-namespace references are not allowed, the template must be in namespace %q",
-			infraRef.Namespace, kcp.Namespace)
+
+	// Resolve the reference to the template object. Which spec field it came
+	// from decides how: the v1beta2 form has no version, so the version is
+	// looked up from the referenced CRD's contract labels.
+	templateObj, err := r.resolveInfraTemplate(ctx, kcp, infraRef)
+	if err != nil {
+		return nil, err
 	}
 
 	// Same metadata the Machine gets, from the same two helpers, so the pair
@@ -1282,11 +1297,11 @@ func (r *KairosControlPlaneReconciler) createInfrastructureMachine(ctx context.C
 	annotations := controlPlaneMachineAnnotations(kcp)
 
 	// Clone infrastructure machine using the helper
-	infraMachine, err := infrastructure.CloneInfrastructureMachine(
+	infraMachine, err := infrastructure.CloneInfrastructureMachineFromTemplate(
 		ctx,
 		r.Client,
 		r.Scheme,
-		infraRef,
+		templateObj,
 		machineName,
 		kcp.Namespace,
 		labels,
@@ -1594,7 +1609,7 @@ func isKubevirtControlPlane(kcp *controlplanev1beta2.KairosControlPlane) bool {
 	if kcp == nil {
 		return false
 	}
-	kind := kcp.Spec.MachineTemplate.InfrastructureRef.Kind
+	kind := kcp.Spec.MachineTemplate.ResolvedInfrastructureRef().Kind
 	return kind == "KubevirtMachineTemplate" || kind == "KubeVirtMachineTemplate"
 }
 

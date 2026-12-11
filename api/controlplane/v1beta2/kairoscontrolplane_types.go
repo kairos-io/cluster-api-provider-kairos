@@ -19,6 +19,7 @@ package v1beta2
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
@@ -218,13 +219,39 @@ type KairosControlPlaneMachineTemplate struct {
 	// Metal3MachineTemplate, KairosFleetMachineTemplate, or any other
 	// CAPI-conformant infrastructure provider's own template kind).
 	//
+	// DEPRECATED. This is the v1beta1 contract's location for the reference.
+	// Set spec.machineTemplate.spec.infrastructureRef instead; it is read in
+	// preference to this field, and it is the only one Cluster API's topology
+	// controller writes, so a ClusterClass cannot use this one. The field is
+	// kept for existing objects and for the `clusterctl generate cluster`
+	// templates that set it, and will be removed no earlier than Cluster API's
+	// own removal of v1beta1-contract compatibility.
+	//
 	// If Namespace is omitted, it defaults to this KairosControlPlane's own
 	// namespace at reconcile time, matching the CAPI convention that
 	// `clusterctl generate cluster` templates rely on. The KairosControlPlane
-	// spec itself is not mutated by this default.
+	// spec itself is not mutated by this default. The replacement field carries
+	// no namespace at all, so it is same-namespace by construction.
 	//
-	// Contract: ControlPlane MUST reference an infrastructure template.
-	InfrastructureRef corev1.ObjectReference `json:"infrastructureRef"`
+	// Contract: ControlPlane MUST reference an infrastructure template. At
+	// least one of this field and spec.machineTemplate.spec.infrastructureRef
+	// must be set on a KairosControlPlane; a KairosControlPlaneTemplate may set
+	// neither, because the topology controller supplies the reference.
+	// +optional
+	InfrastructureRef corev1.ObjectReference `json:"infrastructureRef,omitempty"`
+
+	// Spec carries the fields Cluster API's v1beta2 contract places under
+	// spec.machineTemplate.spec. It exists so that a ClusterClass can drive a
+	// KairosControlPlane: for a control plane on the v1beta2 contract, the
+	// topology controller writes the machine infrastructure reference to
+	// spec.machineTemplate.spec.infrastructureRef and nowhere else.
+	//
+	// A value type with omitzero rather than a pointer, so an unset value is
+	// omitted instead of serialised as an empty object (ADR 0006: CAPI
+	// v1beta2's ObjectMeta carries MinProperties=1, and a rendered `{}` fails
+	// admission on controller writeback).
+	// +optional
+	Spec KairosControlPlaneMachineTemplateSpec `json:"spec,omitempty,omitzero"`
 
 	// NodeDrainTimeout is the total amount of time that the controller will spend
 	// on draining a controlplane node.
@@ -240,8 +267,44 @@ type KairosControlPlaneMachineTemplate struct {
 	// object: CAPI v1beta2's ObjectMeta type carries MinProperties=1, so a
 	// rendered empty `metadata: {}` (which a value-type field with omitempty does
 	// NOT omit) fails admission on controller writeback (ADR 0006).
+	//
+	// This stays at spec.machineTemplate.metadata in the v1beta2 contract: it is
+	// NOT one of the fields that moved under spec.machineTemplate.spec.
 	// +optional
 	Metadata *clusterv1.ObjectMeta `json:"metadata,omitempty"`
+}
+
+// KairosControlPlaneMachineTemplateSpec is the v1beta2 contract's
+// spec.machineTemplate.spec.
+//
+// Only the fields this provider actually honours are declared. A structural
+// schema prunes what it does not know, and server-side apply here sets no
+// strict field validation, so a field declared and ignored is worse than one
+// absent: a ClusterClass author would get silence either way, but a declared
+// field also promises behaviour. The v1beta2 contract additionally defines
+// spec.machineTemplate.spec.taints, .readinessGates and .deletion timeouts
+// under this path; a topology that sets them today has them pruned, which is
+// tracked rather than papered over.
+type KairosControlPlaneMachineTemplateSpec struct {
+	// InfrastructureRef is a reference to a <Kind>MachineTemplate that provides
+	// infrastructure for each control-plane Machine, in the v1beta2 contract's
+	// own reference form: apiGroup, kind and name, with the version resolved
+	// from the referenced CRD's contract labels.
+	//
+	// This is the field Cluster API's topology controller writes for a control
+	// plane on the v1beta2 contract, so it is the one a ClusterClass drives. It
+	// is read in preference to the deprecated
+	// spec.machineTemplate.infrastructureRef.
+	//
+	// It carries no namespace. The referenced template is always in this
+	// KairosControlPlane's own namespace, which is what the deprecated field's
+	// namespace defaulting and cross-namespace refusal amounted to.
+	//
+	// The type's own three subfields are required with MinLength=1 upstream, so
+	// this object is absent-or-complete: a partially filled reference is
+	// rejected by the schema rather than reaching the controller.
+	// +optional
+	InfrastructureRef clusterv1.ContractVersionedObjectReference `json:"infrastructureRef,omitempty,omitzero"`
 }
 
 // KairosConfigTemplateReference is a reference to a KairosConfigTemplate
@@ -478,6 +541,24 @@ type KairosControlPlane struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// Spec is the desired state of the KairosControlPlane.
+	//
+	// A KairosControlPlane must reference an infrastructure machine template,
+	// through either machineTemplate.spec.infrastructureRef (the v1beta2
+	// contract's location, and the only one a ClusterClass can drive) or the
+	// deprecated machineTemplate.infrastructureRef. The rule is "at least one",
+	// not "exactly one": a KairosControlPlane generated from a
+	// KairosControlPlaneTemplate that carries a legacy reference has both, as
+	// the topology controller writes the new path and never clears the legacy
+	// one it copied, so rejecting both-set would make that first apply fail
+	// permanently.
+	//
+	// The rule lives here rather than on KairosControlPlaneMachineTemplate
+	// because KairosControlPlaneTemplate reuses KairosControlPlaneSpec, and on
+	// a template no reference at all is the correct state: the topology
+	// controller supplies it. This is the same kind-scoping device KD-88 used
+	// for the KairosConfig identity rules.
+	// +kubebuilder:validation:XValidation:rule="has(self.machineTemplate.spec) || (has(self.machineTemplate.infrastructureRef) && has(self.machineTemplate.infrastructureRef.name) && self.machineTemplate.infrastructureRef.name != '')",message="machineTemplate.spec.infrastructureRef is required (machineTemplate.infrastructureRef is deprecated but still accepted)",reason=FieldValueRequired,fieldPath=".machineTemplate"
 	Spec   KairosControlPlaneSpec   `json:"spec,omitempty"`
 	Status KairosControlPlaneStatus `json:"status,omitempty"`
 }
@@ -503,4 +584,69 @@ func (c *KairosControlPlane) SetV1Beta1Conditions(conditions clusterv1.Condition
 
 func init() {
 	SchemeBuilder.Register(&KairosControlPlane{}, &KairosControlPlaneList{})
+}
+
+// InfraTemplateRef is a machine infrastructure template reference resolved from
+// whichever of the two spec fields carries it, in a single shape the callers
+// can use without caring which one that was.
+//
+// APIVersion and Namespace are empty when the reference came from the v1beta2
+// path, which carries neither. A caller that needs a GroupVersionKind must look
+// the version up from the referenced CRD's contract labels, which is what
+// external.GetObjectFromContractVersionedRef does. Never synthesise an
+// apiVersion from APIGroup: schema.ParseGroupVersion("infrastructure.cluster.x-k8s.io")
+// yields a Version, not a Group, and would silently produce a wrong GVK.
+type InfraTemplateRef struct {
+	APIGroup   string
+	APIVersion string
+	Kind       string
+	Name       string
+	Namespace  string
+
+	// FromLegacyField records that this came from the deprecated
+	// spec.machineTemplate.infrastructureRef, so a caller can keep the
+	// namespace handling that only that path needs, and so the controller can
+	// say which one it used.
+	FromLegacyField bool
+}
+
+// IsDefined reports whether the reference names anything.
+func (r InfraTemplateRef) IsDefined() bool {
+	return r.Kind != "" && r.Name != ""
+}
+
+// ResolvedInfrastructureRef returns the machine infrastructure template
+// reference to use, preferring the v1beta2 contract's
+// spec.machineTemplate.spec.infrastructureRef over the deprecated
+// spec.machineTemplate.infrastructureRef.
+//
+// It is pure: resolving the reference to an object needs an API call, because
+// the v1beta2 form carries no version. Callers that need the object go through
+// the controller's resolveInfraTemplate.
+func (t KairosControlPlaneMachineTemplate) ResolvedInfrastructureRef() InfraTemplateRef {
+	if ref := t.Spec.InfrastructureRef; ref.Kind != "" && ref.Name != "" {
+		return InfraTemplateRef{
+			APIGroup: ref.APIGroup,
+			Kind:     ref.Kind,
+			Name:     ref.Name,
+		}
+	}
+	legacy := t.InfrastructureRef
+	return InfraTemplateRef{
+		APIGroup:        schema.FromAPIVersionAndKind(legacy.APIVersion, legacy.Kind).Group,
+		APIVersion:      legacy.APIVersion,
+		Kind:            legacy.Kind,
+		Name:            legacy.Name,
+		Namespace:       legacy.Namespace,
+		FromLegacyField: true,
+	}
+}
+
+// HasBothInfrastructureRefs reports whether both the new and the deprecated
+// reference are set, which is the state a KairosControlPlane generated from a
+// template with a legacy reference lands in. It is allowed; the webhook warns
+// when the two disagree, because then only one of them is in effect.
+func (t KairosControlPlaneMachineTemplate) HasBothInfrastructureRefs() bool {
+	return t.Spec.InfrastructureRef.Kind != "" && t.Spec.InfrastructureRef.Name != "" &&
+		t.InfrastructureRef.Kind != "" && t.InfrastructureRef.Name != ""
 }

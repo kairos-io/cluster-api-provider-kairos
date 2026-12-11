@@ -1,5 +1,56 @@
 # Upgrading Kairos CAPI Provider
 
+## Unreleased: `machineTemplate.infrastructureRef` is deprecated
+
+`KairosControlPlane` and `KairosControlPlaneTemplate` gained
+`spec.machineTemplate.spec.infrastructureRef`, the Cluster API v1beta2
+contract's location for the machine infrastructure template reference. It is a
+`ContractVersionedObjectReference`: `apiGroup`, `kind` and `name`, with the API
+version resolved from the referenced CRD's contract labels.
+
+`spec.machineTemplate.infrastructureRef` still works and is still read when the
+new field is unset. It is no longer required by the schema.
+
+**Required operator action: none.** Existing objects keep working unchanged.
+
+**Action needed only to use ClusterClass.** Cluster API's topology controller
+writes the reference to `spec.machineTemplate.spec.infrastructureRef` and never
+to the deprecated field, so a `KairosControlPlaneTemplate` for a ClusterClass
+must use the new one:
+
+```yaml
+spec:
+  template:
+    spec:
+      machineTemplate:
+        spec:
+          infrastructureRef:
+            apiGroup: infrastructure.cluster.x-k8s.io
+            kind: Beskar7MachineTemplate
+            name: my-control-plane-template
+```
+
+Notes:
+
+- Setting both is allowed, and is the state a control plane the topology
+  generated from a template with a legacy reference lands in. The new field
+  wins. The webhook warns if the two name different templates, because then
+  only one of them is in effect. Nothing is ever mirrored or written back
+  between the two.
+- A `KairosControlPlane` must have at least one of the two. A
+  `KairosControlPlaneTemplate` may have neither, because the topology
+  controller supplies it.
+- One edge case becomes stricter. `machineTemplate.infrastructureRef: {}` was
+  schema-valid before, since every subfield of `ObjectReference` is optional,
+  and it never worked. Such an object is now rejected on its next update until
+  one of the two references is set properly.
+- The new reference carries no namespace. The template is always in the
+  `KairosControlPlane`'s own namespace, which is what the deprecated field's
+  namespace defaulting and cross-namespace refusal amounted to. That rule still
+  applies to the deprecated field.
+
+The deprecated field will not be removed before Cluster API removes its own
+v1beta1-contract compatibility.
 ## Unreleased: the CRDs now declare only the v1beta2 contract
 
 The four CRDs used to carry two Cluster API contract labels,
