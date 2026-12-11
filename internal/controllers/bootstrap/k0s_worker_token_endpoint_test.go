@@ -148,6 +148,24 @@ func TestGenerateCloudConfig_K0sWorkerTokenPointsAtControlPlaneEndpoint(t *testi
 	}
 }
 
+// On KubeVirt the token names the LoadBalancer Service address, which is the
+// one in api.sans, even when Cluster.spec.controlPlaneEndpoint names another.
+func TestGenerateCloudConfig_K0sWorkerTokenOnKubevirtUsesTheLoadBalancerService(t *testing.T) {
+	g := NewWithT(t)
+	scheme := charScheme(t)
+	minted := encodeK0sWorkerToken(t, "https://10.0.0.7:6443")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lbService("192.168.50.10", "", 6443)).Build()
+	r := &KairosConfigReconciler{Client: c, Scheme: scheme}
+
+	kc := workerKC("k0s", func(s *bootstrapv1beta2.KairosConfigSpec) { s.WorkerToken = minted })
+	out, err := r.generateCloudConfig(context.Background(), log.Log, kc, charMachine("KubevirtMachine", ""), charCluster(true))
+	g.Expect(err).NotTo(HaveOccurred())
+
+	cfg := renderedK0sWorkerToken(t, out)
+	g.Expect(cfg.Clusters["k0s"].Server).To(Equal("https://192.168.50.10:6443"))
+	g.Expect(cfg.AuthInfos["kubelet-bootstrap"].Token).To(Equal(testWorkerBearer))
+}
+
 func TestGenerateCloudConfig_K0sWorkerTokenUnchangedWithoutEndpoint(t *testing.T) {
 	g := NewWithT(t)
 	scheme := charScheme(t)
@@ -174,60 +192,99 @@ func TestGenerateCloudConfig_K0sWorkerTokenUnchangedOnSingleControlPlane(t *test
 	g.Expect(out).To(ContainSubstring(minted))
 }
 
-func TestK0sEndpointInAPISANs(t *testing.T) {
+// lbService is the <cluster>-control-plane-lb Service of charCluster, with the
+// given ingress and port. An empty ip and hostname leave it without ingress.
+func lbService(ip, hostname string, port int32) *corev1.Service {
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-control-plane-lb", Namespace: "default"},
+	}
+	if port != 0 {
+		svc.Spec.Ports = []corev1.ServicePort{{Name: "api", Port: port}}
+	}
+	if ip != "" || hostname != "" {
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ip, Hostname: hostname}}
+	}
+	return svc
+}
+
+// endpointCluster is charCluster with the given control-plane endpoint.
+func endpointCluster(host string, port int32) *clusterv1.Cluster {
+	c := charCluster(false)
+	c.Spec.ControlPlaneEndpoint = clusterv1.APIEndpoint{Host: host, Port: port}
+	return c
+}
+
+func TestK0sWorkerTokenServer(t *testing.T) {
 	scheme := charScheme(t)
 	otherCluster := controlPlaneKC("other-cp-0", bootstrapv1beta2.ControlPlaneRoleInit)
 	otherCluster.Labels[clusterv1.ClusterNameLabel] = "other-cluster"
+	kubevirt := charMachine("KubevirtMachine", "")
 
 	tests := []struct {
 		name    string
 		objects []client.Object
 		machine *clusterv1.Machine
 		cluster *clusterv1.Cluster
-		want    bool
+		want    string
 	}{
-		{name: "HA init member", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: true},
-		{name: "HA join member", objects: []client.Object{controlPlaneKC("cp-1", bootstrapv1beta2.ControlPlaneRoleJoin)}, machine: charMachine("Metal3Machine", ""), cluster: charCluster(true), want: true},
-		{name: "single control plane", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
-		{name: "HA member of another cluster", objects: []client.Object{otherCluster}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
-		{name: "no control-plane KairosConfig", machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: false},
-		{name: "KubeVirt LoadBalancer endpoint", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: charMachine("KubevirtMachine", ""), cluster: charCluster(true), want: true},
-		{name: "endpoint not set", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(false), want: false},
-		{name: "no cluster", machine: charMachine("KubevirtMachine", ""), want: false},
+		{name: "HA init member", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: "10.0.0.42:6443"},
+		{name: "HA join member", objects: []client.Object{controlPlaneKC("cp-1", bootstrapv1beta2.ControlPlaneRoleJoin)}, machine: charMachine("Metal3Machine", ""), cluster: charCluster(true), want: "10.0.0.42:6443"},
+		{name: "single control plane", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: ""},
+		{
+			name: "single member beside join members after a scale from 1 to 3",
+			objects: []client.Object{
+				controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle),
+				controlPlaneKC("cp-1", bootstrapv1beta2.ControlPlaneRoleJoin),
+				controlPlaneKC("cp-2", bootstrapv1beta2.ControlPlaneRoleJoin),
+			},
+			machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: "",
+		},
+		{name: "HA member of another cluster", objects: []client.Object{otherCluster}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: ""},
+		{name: "no control-plane KairosConfig", machine: charMachine("VSphereMachine", ""), cluster: charCluster(true), want: ""},
+		{name: "endpoint not set", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: charCluster(false), want: ""},
+		{name: "no cluster", machine: kubevirt, want: ""},
+
+		// KubeVirt: the LoadBalancer Service address is the one in api.sans,
+		// whatever Cluster.spec.controlPlaneEndpoint says.
+		{name: "KubeVirt Service address differs from the Cluster endpoint", objects: []client.Object{lbService("192.168.50.10", "", 6443)}, machine: kubevirt, cluster: charCluster(true), want: "192.168.50.10:6443"},
+		{name: "KubeVirt Service address with no Cluster endpoint", objects: []client.Object{lbService("192.168.50.10", "", 6443)}, machine: kubevirt, cluster: charCluster(false), want: "192.168.50.10:6443"},
+		{name: "KubeVirt Service on another port", objects: []client.Object{lbService("192.168.50.10", "", 7443)}, machine: kubevirt, cluster: charCluster(true), want: "192.168.50.10:7443"},
+		{name: "KubeVirt Service without ports", objects: []client.Object{lbService("192.168.50.10", "", 0)}, machine: kubevirt, cluster: charCluster(true), want: "192.168.50.10:6443"},
+		{name: "KubeVirt Service hostname ingress", objects: []client.Object{lbService("", "cp.example.test", 6443)}, machine: kubevirt, cluster: charCluster(true), want: "cp.example.test:6443"},
+		{name: "KubeVirt Service without ingress", objects: []client.Object{lbService("", "", 6443)}, machine: kubevirt, cluster: charCluster(true), want: ""},
+		{name: "KubeVirt without a Service", machine: kubevirt, cluster: charCluster(true), want: ""},
+		{name: "KubeVirt Service hostname that is not a DNS name", objects: []client.Object{lbService("", "not a host", 6443)}, machine: kubevirt, cluster: charCluster(true), want: ""},
+		{name: "Cluster endpoint that is not a DNS name", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: endpointCluster("cp.example.test/x", 6443), want: ""},
+		{name: "Cluster endpoint DNS name", objects: []client.Object{controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleInit)}, machine: charMachine("VSphereMachine", ""), cluster: endpointCluster("cp.example.test", 6443), want: "cp.example.test:6443"},
+		{name: "KubeVirt single control plane", objects: []client.Object{lbService("192.168.50.10", "", 6443), controlPlaneKC("cp-0", bootstrapv1beta2.ControlPlaneRoleSingle)}, machine: kubevirt, cluster: charCluster(true), want: "192.168.50.10:6443"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
-			got, err := k0sEndpointInAPISANs(context.Background(), c, JoinRequest{Machine: tt.machine, Cluster: tt.cluster})
+			got, err := k0sWorkerTokenServer(context.Background(), c, JoinRequest{Machine: tt.machine, Cluster: tt.cluster})
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(got).To(Equal(tt.want))
 		})
 	}
 }
 
-func TestK0sWorkerTokenForEndpoint(t *testing.T) {
+func TestK0sWorkerTokenForServer(t *testing.T) {
 	minted := encodeK0sWorkerToken(t, "https://10.0.0.7:6443")
-	withEndpoint := func(host string, port int32) *clusterv1.Cluster {
-		return &clusterv1.Cluster{Spec: clusterv1.ClusterSpec{ControlPlaneEndpoint: clusterv1.APIEndpoint{Host: host, Port: port}}}
-	}
 
 	tests := []struct {
-		name    string
-		token   string
-		cluster *clusterv1.Cluster
-		server  string
+		name   string
+		server string
+		want   string
 	}{
-		{name: "VIP endpoint", token: minted, cluster: withEndpoint("192.168.1.100", 6443), server: "https://192.168.1.100:6443"},
-		{name: "IPv6 endpoint", token: minted, cluster: withEndpoint("fd00::100", 6443), server: "https://[fd00::100]:6443"},
-		{name: "endpoint not set", token: minted, cluster: withEndpoint("", 0), server: "https://10.0.0.7:6443"},
-		{name: "endpoint without port", token: minted, cluster: withEndpoint("192.168.1.100", 0), server: "https://10.0.0.7:6443"},
-		{name: "no cluster", token: minted, cluster: nil, server: "https://10.0.0.7:6443"},
+		{name: "IPv4", server: "192.168.1.100:6443", want: "https://192.168.1.100:6443"},
+		{name: "IPv6", server: "[fd00::100]:6443", want: "https://[fd00::100]:6443"},
+		{name: "hostname", server: "cp.example.test:7443", want: "https://cp.example.test:7443"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
-			out := k0sWorkerTokenForEndpoint(tt.token, tt.cluster)
+			out := k0sWorkerTokenForServer(context.Background(), minted, tt.server)
 			raw, err := base64.StdEncoding.DecodeString(out)
 			g.Expect(err).NotTo(HaveOccurred())
 			gz, err := gzip.NewReader(bytes.NewReader(raw))
@@ -236,12 +293,14 @@ func TestK0sWorkerTokenForEndpoint(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			cfg, err := clientcmd.Load(data)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(cfg.Clusters["k0s"].Server).To(Equal(tt.server))
+			g.Expect(cfg.Clusters["k0s"].Server).To(Equal(tt.want))
+			g.Expect(cfg.Clusters["k0s"].CertificateAuthorityData).To(Equal([]byte("test-ca")))
+			g.Expect(cfg.AuthInfos["kubelet-bootstrap"].Token).To(Equal(testWorkerBearer))
 		})
 	}
 
 	t.Run("a token it cannot read is kept", func(t *testing.T) {
 		g := NewWithT(t)
-		g.Expect(k0sWorkerTokenForEndpoint("not-a-k0s-token", withEndpoint("192.168.1.100", 6443))).To(Equal("not-a-k0s-token"))
+		g.Expect(k0sWorkerTokenForServer(context.Background(), "not-a-k0s-token", "192.168.1.100:6443")).To(Equal("not-a-k0s-token"))
 	})
 }

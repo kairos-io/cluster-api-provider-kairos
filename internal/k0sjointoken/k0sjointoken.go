@@ -245,10 +245,19 @@ func load(encoded string) (*clientcmdapi.Config, *clientcmdapi.Cluster, error) {
 // kubeconfig are kept. It reads controller and worker tokens alike and does
 // not look at the bearer. When the server already has that host and port the
 // input is returned as it is. Errors never quote the input.
+//
+// It refuses a token that does not pin its own CA in
+// certificate-authority-data, or that skips TLS verification. Such a token
+// trusts whatever the node trusts, so pointing it at another host could hand
+// the bearer to any server holding a publicly trusted certificate for it; the
+// minted address at least names the controller that minted it.
 func SetServerHost(encoded, hostPort string) (string, error) {
 	cfg, cluster, err := load(encoded)
 	if err != nil {
 		return "", err
+	}
+	if len(cluster.CertificateAuthorityData) == 0 || cluster.InsecureSkipTLSVerify {
+		return "", errors.New("decode k0s join token: the token does not pin its own CA, so its server is not rewritten")
 	}
 	if cluster.Server == "" {
 		return "", errors.New("decode k0s join token: no server")

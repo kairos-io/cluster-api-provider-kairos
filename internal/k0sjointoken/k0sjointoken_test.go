@@ -379,6 +379,12 @@ func TestSetServerHost(t *testing.T) {
 		"no server": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    certificate-authority-data: dGVzdC1jYQ==\n" +
 			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
 		"server without host": workerToken("SECRETVALUE"),
+		"no CA": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"CA file path instead of data": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n    certificate-authority: /var/lib/k0s/pki/ca.crt\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"skips TLS verification": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n    certificate-authority-data: dGVzdC1jYQ==\n    insecure-skip-tls-verify: true\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
