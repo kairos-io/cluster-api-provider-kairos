@@ -129,11 +129,24 @@ func k0sJoinServerHost(server string) string {
 // k0sJoinServers is the outcome of choosing a server for a join token.
 type k0sJoinServers struct {
 	// urls are the join API URLs of the live members that are Machines of this
-	// control plane, lowest address first.
+	// control plane: every address the infrastructure provider published
+	// first, lowest address first within each group, then the addresses
+	// matched through a Node (KD-98).
 	urls []string
 	// unmatched counts the ready addresses the apiserver lists that are not
 	// the address of any Machine of this control plane.
 	unmatched int
+	// unmatchedAddrs are those addresses, lowest first, so the reason a join
+	// token was held back can name them.
+	unmatchedAddrs []string
+	// viaNode holds the urls whose address was matched through a Node rather
+	// than through Machine.status.addresses. Those are the less trusted half
+	// (see ha_member_addresses.go), so the caller verifies the member before
+	// naming one in a token.
+	viaNode map[string]bool
+	// providerCount and nodeCount are how many addresses each source
+	// contributed, for the same reason.
+	providerCount, nodeCount int
 }
 
 // kubernetesEndpointSliceKey names the EndpointSlice kube-apiserver itself
@@ -153,15 +166,29 @@ var kubernetesEndpointSliceKey = types.NamespacedName{Namespace: metav1.Namespac
 // kubernetes.io/service-name=kubernetes label are not read.
 //
 // Membership comes from the management cluster: an address counts only if it
-// is in status.addresses of one of this control plane's Machines that is not
-// being deleted. A join token therefore always points at one of our own
-// members. An address also held by a Machine being deleted is left out, since
-// a member on its way out may still be listed.
+// belongs to one of this control plane's Machines that is not being deleted. A
+// join token therefore always points at one of our own members. An address
+// also held by a Machine being deleted is left out, since a member on its way
+// out may still be listed.
+//
+// A Machine's addresses come from status.addresses, and, for a Machine that
+// published none that parse as an IP, from the Node its nodeRef names
+// (KD-98: status.addresses is optional in the v1beta2 contract, and the
+// providers whose nodes self-discover their providerID publish nothing).
+// Node-sourced addresses are ranked after provider-published ones and are
+// reported in viaNode, because a Node's addresses are written by that node's
+// own kubelet; ha_member_addresses.go has the constraints, and the caller
+// verifies the member itself before naming one in a token.
 //
 // The address must also be on a ready, non-terminating endpoint and parse as a
-// unicast IP; loopback and unspecified addresses are dropped.
+// global unicast IP, so loopback, unspecified, multicast and link-local are
+// dropped.
 func liveK0sJoinServers(ctx context.Context, wc client.Client, machines []*clusterv1.Machine) (k0sJoinServers, error) {
 	ours := ownMemberAddresses(machines)
+	// KD-98: status.addresses is optional in the v1beta2 contract, so a
+	// conformant provider may publish none. Fall back to the Node each
+	// Machine's nodeRef names, for the Machines that published nothing usable.
+	viaNode := nodeMemberAddresses(ctx, wc, machines, ours)
 	slice := &discoveryv1.EndpointSlice{}
 	if err := wc.Get(ctx, kubernetesEndpointSliceKey, slice); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -172,9 +199,9 @@ func liveK0sJoinServers(ctx context.Context, wc client.Client, machines []*clust
 	if slice.AddressType != discoveryv1.AddressTypeIPv4 && slice.AddressType != discoveryv1.AddressTypeIPv6 {
 		return k0sJoinServers{}, nil
 	}
-	var out k0sJoinServers
+	out := k0sJoinServers{viaNode: map[string]bool{}}
 	seen := map[string]bool{}
-	var ips []net.IP
+	var providerIPs, nodeIPs, unmatchedIPs []net.IP
 	for _, ep := range slice.Endpoints {
 		if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 			continue
@@ -184,7 +211,10 @@ func liveK0sJoinServers(ctx context.Context, wc client.Client, machines []*clust
 		}
 		for _, addr := range ep.Addresses {
 			ip := net.ParseIP(addr)
-			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+			// IsGlobalUnicast covers loopback, unspecified and multicast, and
+			// additionally drops link-local, which a join token must never
+			// name: it is not reachable from another node.
+			if ip == nil || !ip.IsGlobalUnicast() {
 				continue
 			}
 			key := ip.String()
@@ -192,16 +222,37 @@ func liveK0sJoinServers(ctx context.Context, wc client.Client, machines []*clust
 				continue
 			}
 			seen[key] = true
-			if !ours[key] {
+			switch {
+			case ours[key]:
+				providerIPs = append(providerIPs, ip)
+			case viaNode[key]:
+				nodeIPs = append(nodeIPs, ip)
+			default:
 				out.unmatched++
-				continue
+				unmatchedIPs = append(unmatchedIPs, ip)
 			}
-			ips = append(ips, ip)
 		}
 	}
-	sort.Slice(ips, func(i, j int) bool { return bytes.Compare(ips[i].To16(), ips[j].To16()) < 0 })
-	for _, ip := range ips {
+	byAddress := func(ips []net.IP) {
+		sort.Slice(ips, func(i, j int) bool { return bytes.Compare(ips[i].To16(), ips[j].To16()) < 0 })
+	}
+	byAddress(providerIPs)
+	byAddress(nodeIPs)
+	byAddress(unmatchedIPs)
+	out.providerCount, out.nodeCount = len(providerIPs), len(nodeIPs)
+	// Provider-published addresses first, so the member a token names only
+	// comes from a Node when nothing else is live. A low node-sourced address
+	// must not outrank a legitimate one.
+	for _, ip := range providerIPs {
 		out.urls = append(out.urls, k0sJoinServerURL(ip))
+	}
+	for _, ip := range nodeIPs {
+		url := k0sJoinServerURL(ip)
+		out.viaNode[url] = true
+		out.urls = append(out.urls, url)
+	}
+	for _, ip := range unmatchedIPs {
+		out.unmatchedAddrs = append(out.unmatchedAddrs, ip.String())
 	}
 	return out, nil
 }
@@ -227,6 +278,59 @@ func ownMemberAddresses(machines []*clusterv1.Machine) map[string]bool {
 		delete(live, ip)
 	}
 	return live
+}
+
+// verifyK0sJoinServerVia requires the member at a node-sourced join URL to
+// prove it serves the pinned workload cluster. It returns "" when the address
+// may be used, or the reason it may not.
+//
+// This is the verify-before-use half of KD-98. The membership filter it stands
+// in for reads a value a management-cluster controller wrote; a node-sourced
+// address does not have that provenance, so the address has to demonstrate
+// what it is instead: a TLS handshake against the workload CA that is valid
+// for that IP, then a kube-system UID equal to the pin. Both are things only
+// the real cluster can produce.
+//
+// Unlike the endpoint check in the caller, a mismatch here does NOT trip the
+// identity freeze. A node that can write its own Node status chooses which
+// address this dials, and a freeze needs an operator to clear, so letting that
+// address trip one would hand the workload side a way to stop the control
+// plane. An address that does not verify is simply not used, and the warning
+// says so.
+func (r *KairosControlPlaneReconciler) verifyK0sJoinServerVia(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, cluster *clusterv1.Cluster, joinURL string) string {
+	host := k0sJoinServerHost(joinURL)
+	if host == "" {
+		return "the only live control-plane member has no usable address"
+	}
+	pin := kcp.Annotations[WorkloadClusterUIDAnnotation]
+	if pin == "" {
+		// Nothing to check against yet. Fail closed: the fallback is only
+		// available once the cluster identity is pinned, which the identity
+		// reconcile does as soon as the control plane answers.
+		return fmt.Sprintf("the only live control-plane member (%s) is known from its Node rather than from the infrastructure provider, "+
+			"and the workload cluster identity is not pinned yet, so it cannot be verified", host)
+	}
+
+	factory := r.MemberClientFactory
+	if factory == nil {
+		factory = r.defaultMemberClient
+	}
+	mc, err := factory(ctx, cluster, host)
+	if err != nil {
+		return fmt.Sprintf("cannot reach the only live control-plane member (%s), known from its Node, to verify it: %v", host, err)
+	}
+	uid, err := readWorkloadIdentity(ctx, mc, memberRequestTimeout)
+	if err != nil {
+		return fmt.Sprintf("the only live control-plane member (%s), known from its Node, did not answer a verified identity read: %v", host, err)
+	}
+	if uid != pin {
+		log.Info("A control-plane member known from its Node reports another cluster; not issuing a join token through it",
+			"member", host, "observed", uid, "pinned", pin)
+		return fmt.Sprintf("the only live control-plane member (%s) is known from its Node and reports workload cluster %s, not the pinned %s",
+			host, uid, pin)
+	}
+	log.V(4).Info("Verified a node-sourced control-plane member before issuing a join token through it", "member", host)
+	return ""
 }
 
 func containsString(list []string, s string) bool {
@@ -443,11 +547,30 @@ func (r *KairosControlPlaneReconciler) ensureK0sControllerJoinTokenAt(ctx contex
 	}
 	live := servers.urls
 	if len(live) == 0 {
+		// Name both sources and the addresses that matched neither. Without
+		// them this reads as a mystery; with them it is a one-line diagnosis
+		// of whether the provider published nothing (KD-98), the Node could
+		// not be matched, or the apiserver is advertising an address no
+		// source knows.
 		reason := fmt.Sprintf("no live control-plane member to issue a k0s join token for: the apiserver lists %d ready address(es) "+
-			"in the workload default/kubernetes EndpointSlice and none is in status.addresses of a control-plane Machine of this cluster",
-			servers.unmatched)
+			"in the workload default/kubernetes EndpointSlice (%s) and none belongs to a control-plane Machine of this cluster, "+
+			"whose addresses are known from status.addresses (%d) and from the Node of each Machine that published none (%d)",
+			servers.unmatched, strings.Join(servers.unmatchedAddrs, ", "), servers.providerCount, servers.nodeCount)
 		r.k0sJoinTokenWarning(kcp, "K0sJoinTokenNoLiveMember", "No join token issued for the next control-plane member: %s.", reason)
 		return "", reason, nil
+	}
+	// ADR 0013 "URL source", as amended by KD-98: a node-sourced address rests
+	// on a value the node's own kubelet writes, so it is not enough that some
+	// controller attributed it to one of our Machines. Before such an address
+	// is named in a token, require the member at it to prove it serves the
+	// pinned cluster. That is strictly stronger than the membership filter it
+	// stands in for, and it also means a node-sourced address is unusable
+	// until the identity is pinned.
+	if servers.viaNode[live[0]] {
+		if reason := r.verifyK0sJoinServerVia(ctx, log, kcp, cluster, live[0]); reason != "" {
+			r.k0sJoinTokenWarning(kcp, "K0sJoinTokenMemberUnverified", "No join token issued for the next control-plane member: %s.", reason)
+			return "", reason, nil
+		}
 	}
 
 	stored := inspectStoredK0sJoinToken(secret)

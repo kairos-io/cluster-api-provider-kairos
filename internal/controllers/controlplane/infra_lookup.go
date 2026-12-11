@@ -129,9 +129,11 @@ func (r *KairosControlPlaneReconciler) getNodeIP(ctx context.Context, log logr.L
 		return "", nil
 	default:
 		// Any other CAPI-conformant infrastructure provider. status.addresses is
-		// contract-mandated on an infra machine and uses the standard
-		// MachineAddresses shape, so the generic extractor already understands it —
-		// there is nothing provider-specific left to special-case.
+		// OPTIONAL on an infra machine and core Cluster API does not consume it
+		// (v1beta2 contract, "InfraMachine: addresses"); when a provider does
+		// publish it, it uses the standard MachineAddresses shape, so the generic
+		// extractor already understands it — there is nothing provider-specific
+		// left to special-case.
 		//
 		// Report "no IP" WITHOUT an error when nothing is published, for the same
 		// reason as KairosFleetMachine above: the only consumer is the opt-in,
