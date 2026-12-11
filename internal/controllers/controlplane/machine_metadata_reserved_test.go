@@ -70,7 +70,10 @@ func plantingTemplate() *clusterv1.ObjectMeta {
 // prefix would take keys away from templates that are theirs to set.
 func TestReservedMachineAnnotations_Exact(t *testing.T) {
 	g := NewWithT(t)
-	want := map[string]bool{renderedNodeNameAnnotation: true}
+	want := map[string]bool{
+		renderedNodeNameAnnotation: true,
+		memberAddressAnnotation:    true,
+	}
 	for _, k := range leaveStateKeys() {
 		want[k] = true
 	}

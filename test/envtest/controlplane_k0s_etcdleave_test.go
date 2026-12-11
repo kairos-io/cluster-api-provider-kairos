@@ -48,6 +48,7 @@ import (
 
 const (
 	etcdLeaveHookKey              = clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/kairos-etcd-leave"
+	memberAddressKey              = "controlplane.cluster.x-k8s.io/member-address"
 	etcdLeaveRequestedAtKey       = "controlplane.cluster.x-k8s.io/etcd-leave-requested-at"
 	etcdMemberLeaveRequestedAtKey = "controlplane.cluster.x-k8s.io/etcd-member-leave-requested-at"
 )
@@ -272,6 +273,10 @@ type k0sLeaveOptions struct {
 	// leaverUnreported: the leaver has a NodeRef but never reported into
 	// etcd-status.
 	leaverUnreported bool
+	// recordedKeepers: the two staying members publish NO status.addresses and
+	// carry the member-address record instead, which is what an infrastructure
+	// provider that publishes no addresses leaves behind (KD-98 PR-2).
+	recordedKeepers bool
 }
 
 // k0sExtraMachine is a control-plane Machine without a NodeRef whose
@@ -416,8 +421,16 @@ func startK0sLeaveClusterWith(t *testing.T, name string, opts k0sLeaveOptions) (
 		leaverNodeRef = ""
 	}
 	leaver := mk(k.leaverKey.Name, leaverNodeRef, opts.leaverHostname, annotations, k0sLeaverIP, vip)
-	mk(k.kcpName+"-1", "keeper-a", "", nil, "10.11.0.11", endpointHost)
-	mk(k.kcpName+"-2", "keeper-b", "", nil, "10.11.0.12")
+	if opts.recordedKeepers {
+		// No published address at all: the only way to reach either keeper is
+		// the record. The endpoint does not answer in this fixture, so if the
+		// record is not used the leave has nothing to dial.
+		mk(k.kcpName+"-1", "keeper-a", "", map[string]string{memberAddressKey: "10.11.0.11"}, endpointHost)
+		mk(k.kcpName+"-2", "keeper-b", "", map[string]string{memberAddressKey: "10.11.0.12"})
+	} else {
+		mk(k.kcpName+"-1", "keeper-a", "", nil, "10.11.0.11", endpointHost)
+		mk(k.kcpName+"-2", "keeper-b", "", nil, "10.11.0.12")
+	}
 	for _, x := range opts.extraMachines {
 		ownedByKCP = !x.notOwned
 		mk(x.name, x.nodeRef, x.hostname, x.annotations)
@@ -622,4 +635,39 @@ func TestHA_K0sEtcdLeave_ContradictingKairosConfigStillLeaves(t *testing.T) {
 		ContainSubstring(k.leaverKey.Name),
 		ContainSubstring("says k3s"),
 	)))
+}
+
+// KD-98 PR-2: a leave on an infrastructure provider that publishes no Machine
+// addresses.
+//
+// Both staying members here publish nothing and are reachable only through the
+// member-address record. The control-plane endpoint does not answer in this
+// fixture, which is the point: before the record existed there was no
+// candidate at all and the leave went to the endpoint, which on a real cluster
+// is the leaving member's own dying apiserver whenever it holds the VIP. If the
+// record is not used, this test has nothing to dial and the leave never
+// delegates.
+func TestHA_K0sEtcdLeave_UsesTheRecordedMemberAddress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+	g := NewWithT(t)
+	stuckSince := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	k, teardown := startK0sLeaveClusterWith(t, "ha-k0s-leave-recorded", k0sLeaveOptions{
+		recordedKeepers:   true,
+		leaverAnnotations: map[string]string{etcdLeaveRequestedAtKey: stuckSince},
+	})
+	defer teardown()
+	ctx, wc := k.ctx, k.wc
+
+	g.Eventually(func() (bool, error) { return k0sEtcdMemberLeave(ctx, wc, "leaver-node") },
+		30*time.Second, 500*time.Millisecond).Should(BeTrue(),
+		"the leave must be delegated through a member found via its recorded address")
+
+	// It went to a recorded keeper, and never to the member that is leaving.
+	dialed := k.members.addresses()
+	g.Expect(dialed).ToNot(BeEmpty(), "a recorded address must be dialled")
+	g.Expect(dialed).To(HaveEach(BeElementOf("10.11.0.11", "10.11.0.12")))
+	g.Expect(dialed).ToNot(ContainElement(k0sLeaverIP),
+		"the leave must never be aimed at the member that is leaving")
 }

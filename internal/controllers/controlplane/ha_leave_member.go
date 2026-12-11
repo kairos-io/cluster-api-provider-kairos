@@ -106,17 +106,53 @@ func memberRESTConfig(base *rest.Config, ip string) (*rest.Config, error) {
 	return cfg, nil
 }
 
+// leaveCandidate is one member address the etcd-leave traffic may go to, with
+// where the KCP learned it from.
+//
+// viaRecord marks an address that came from the member-address record rather
+// than from Machine.status.addresses. The record's value was proved before it
+// was written, but the node chose which address was offered, so every identity
+// comparison on such an address is non-freezing: see the ADR 0014 amendment,
+// and connectVerified / observeWorkloadIdentity for the two places it matters.
+type leaveCandidate struct {
+	ip        string
+	viaRecord bool
+}
+
 // leaveCandidateIPs returns the member addresses the etcd-leave traffic for
 // target may go to, in the order they are tried.
 //
-// An address qualifies when it is in status.addresses of exactly one Machine
-// in machines, that Machine is neither target nor being deleted, and no
-// Machine being deleted also reports it (ownMemberAddresses, ADR 0013). It
-// must be a unicast IP that is not loopback or link-local, and it must not be
-// one of exclude: the control-plane endpoint host, which the member holding
-// the VIP may also report. Addresses of Machines that have a Node come first;
-// each group is sorted by address.
-func leaveCandidateIPs(machines []*clusterv1.Machine, target *clusterv1.Machine, exclude ...string) []string {
+// An address qualifies when exactly one Machine in machines reports it, that
+// Machine is neither target nor being deleted, and no Machine being deleted
+// also reports it (ownMemberAddresses, ADR 0013). It must be a global unicast
+// IP, and it must not be one of exclude: the control-plane endpoint host, which
+// the member holding the VIP may also report. Addresses of Machines that have a
+// Node come first; each group is sorted by address.
+//
+// A Machine reports an address either by publishing it in status.addresses or,
+// when the infrastructure provider published none, through the member-address
+// record (KD-98 PR-2, ADR 0014 as amended). The two are not interchangeable,
+// and the asymmetries below are the decision rather than implementation
+// detail:
+//
+//   - A provider-published address is never record-sourced, and a record
+//     claiming one is discarded. The provider's value is the one in use.
+//   - An address two records claim is INERT: neither a candidate nor a
+//     subtractor. Making it subtract is what would turn one forged record into
+//     a denial of service on another Machine's leave.
+//   - A record never removes a provider-published candidate. On CAPV, CAPM3 and
+//     CAPK a node has no influence over the leave at all today, and that must
+//     not change.
+//   - Record-sourced addresses rank after every provider-published one, so a
+//     low recorded address cannot outrank a real member.
+//   - The record source is used only when target's own address is known from a
+//     source of at least equal strength. Otherwise a staying Machine whose
+//     record named target's address would aim the leave at the member that is
+//     leaving, with nothing to contest it.
+//
+// The result is capped at maxLeaveCandidates. The identity check consults the
+// same list, so the cap can never hide a path the leave would still dial.
+func leaveCandidateIPs(machines []*clusterv1.Machine, target *clusterv1.Machine, exclude ...string) []leaveCandidate {
 	ours := ownMemberAddresses(machines)
 	skip := map[string]bool{}
 	for _, h := range exclude {
@@ -130,9 +166,45 @@ func leaveCandidateIPs(machines []*clusterv1.Machine, target *clusterv1.Machine,
 		}
 	}
 
+	// Every address any Machine publishes, so a record that restates one can be
+	// discarded, and so "provider wins" does not depend on iteration order.
+	published := map[string]bool{}
+	for _, m := range machines {
+		for _, a := range m.Status.Addresses {
+			if ip := net.ParseIP(a.Address); ip != nil {
+				published[ip.String()] = true
+			}
+		}
+	}
+
+	// Record-sourced addresses, counted so a contested one can be made inert,
+	// and with the leaving Machines' records collected separately: a record
+	// subtracts only from the record pool.
+	recordedBy := map[string]int{}
+	recordLeaving := map[string]bool{}
+	for _, m := range machines {
+		ip := recordedMemberAddress(m)
+		if ip == nil || published[ip.String()] {
+			continue
+		}
+		key := ip.String()
+		recordedBy[key]++
+		if !m.DeletionTimestamp.IsZero() {
+			recordLeaving[key] = true
+		}
+	}
+
+	// R1d: without the target's own address, a record-sourced candidate cannot
+	// be told apart from the target itself, so the record source is not used.
+	targetKnown := machinePublishesAnIP(target) || recordedMemberAddress(target) != nil
+	if ip := recordedMemberAddress(target); ip != nil {
+		skip[ip.String()] = true
+	}
+
 	type candidate struct {
 		ip         net.IP
 		registered bool
+		viaRecord  bool
 	}
 	reportedBy := map[string]int{}
 	var cands []candidate
@@ -157,18 +229,45 @@ func leaveCandidateIPs(machines []*clusterv1.Machine, target *clusterv1.Machine,
 			}
 			cands = append(cands, candidate{ip: ip, registered: m.Status.NodeRef.IsDefined()})
 		}
+		if !targetKnown {
+			continue
+		}
+		ip := recordedMemberAddress(m)
+		if ip == nil {
+			continue
+		}
+		key := ip.String()
+		// Discarded, not contested, when the provider published it elsewhere;
+		// inert when another record claims it; subtracted only by a leaving
+		// Machine's own record.
+		if published[key] || recordedBy[key] != 1 || recordLeaving[key] || skip[key] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		cands = append(cands, candidate{ip: ip, registered: m.Status.NodeRef.IsDefined(), viaRecord: true})
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
+		// Provenance outranks everything: a record is only consulted once every
+		// provider-published member has been tried.
+		if cands[i].viaRecord != cands[j].viaRecord {
+			return !cands[i].viaRecord
+		}
 		if cands[i].registered != cands[j].registered {
 			return cands[i].registered
 		}
 		return bytes.Compare(cands[i].ip.To16(), cands[j].ip.To16()) < 0
 	})
-	out := make([]string, 0, len(cands))
+	out := make([]leaveCandidate, 0, len(cands))
 	for _, c := range cands {
-		// An address two Machines report does not name one member.
-		if key := c.ip.String(); reportedBy[key] == 1 {
-			out = append(out, key)
+		key := c.ip.String()
+		// An address two Machines publish does not name one member. The record
+		// pool applied the same rule above.
+		if !c.viaRecord && reportedBy[key] != 1 {
+			continue
+		}
+		out = append(out, leaveCandidate{ip: key, viaRecord: c.viaRecord})
+		if len(out) == maxLeaveCandidates {
+			break
 		}
 	}
 	return out
@@ -240,18 +339,23 @@ func (r *KairosControlPlaneReconciler) connectVerified(ctx context.Context, log 
 		factory = r.defaultMemberClient
 	}
 	var errs []error
-	for _, ip := range leaveCandidateIPs(machines, target, leaveExcludedHosts(kcp, cluster)...) {
-		conn, err := r.verifiedLeaveConn(ctx, log, kcp, ip, readLeaveCM, func() (client.Client, error) { return factory(ctx, cluster, ip) })
+	for _, cand := range leaveCandidateIPs(machines, target, leaveExcludedHosts(kcp, cluster)...) {
+		ip := cand.ip
+		conn, err := r.verifiedLeaveConn(ctx, log, kcp, ip, cand.viaRecord, readLeaveCM, func() (client.Client, error) { return factory(ctx, cluster, ip) })
 		if err == nil {
 			return conn, nil
 		}
+		// Only a management-provenance path can report a cluster swap, so only
+		// its mismatch stops the leave. A record-sourced candidate never gets
+		// here with this error: verifiedLeaveConn gave it a non-freezing
+		// comparison, which reports a plain error instead.
 		if errors.Is(err, errWorkloadIdentityChanged) {
 			return leaveConn{}, err
 		}
 		log.V(1).Info("etcd-leave: member did not answer; trying the next", "machine", target.Name, "member", ip, "reason", err.Error())
 		errs = append(errs, fmt.Errorf("member %s: %w", ip, err))
 	}
-	conn, err := r.verifiedLeaveConn(ctx, log, kcp, leaveViaEndpoint, readLeaveCM, func() (client.Client, error) { return r.workloadClientFor(ctx, cluster) })
+	conn, err := r.verifiedLeaveConn(ctx, log, kcp, leaveViaEndpoint, false, readLeaveCM, func() (client.Client, error) { return r.workloadClientFor(ctx, cluster) })
 	if err == nil {
 		return conn, nil
 	}
@@ -265,13 +369,21 @@ func (r *KairosControlPlaneReconciler) connectVerified(ctx context.Context, log 
 // verifiedLeaveConn is readLeaveThrough followed by the identity check on the
 // same client. Without readLeaveCM it builds the client and checks its
 // identity only; the connection's cm is then empty.
-func (r *KairosControlPlaneReconciler) verifiedLeaveConn(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, via string, readLeaveCM bool, build func() (client.Client, error)) (leaveConn, error) {
+func (r *KairosControlPlaneReconciler) verifiedLeaveConn(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, via string, viaRecord, readLeaveCM bool, build func() (client.Client, error)) (leaveConn, error) {
+	verify := r.verifyPinnedWorkloadIdentity
+	if viaRecord {
+		// The freezing comparison is never run on an address a node offered.
+		// Tripping the freeze is not undoable here: verifyPinnedWorkloadIdentity
+		// patches the marker in and emits its event before returning, so the
+		// only safe design is not to call it (ADR 0014 as amended).
+		verify = r.checkRecordedMemberIdentity
+	}
 	if !readLeaveCM {
 		wc, err := build()
 		if err != nil {
 			return leaveConn{}, fmt.Errorf("build client: %w", err)
 		}
-		if err := r.verifyPinnedWorkloadIdentity(ctx, log, kcp, wc, via); err != nil {
+		if err := verify(ctx, log, kcp, wc, via); err != nil {
 			return leaveConn{}, err
 		}
 		return leaveConn{client: wc, via: via, cm: &corev1.ConfigMap{}}, nil
@@ -280,10 +392,37 @@ func (r *KairosControlPlaneReconciler) verifiedLeaveConn(ctx context.Context, lo
 	if err != nil {
 		return leaveConn{}, err
 	}
-	if err := r.verifyPinnedWorkloadIdentity(ctx, log, kcp, conn.client, via); err != nil {
+	if err := verify(ctx, log, kcp, conn.client, via); err != nil {
 		return leaveConn{}, err
 	}
 	return conn, nil
+}
+
+// checkRecordedMemberIdentity is verifyPinnedWorkloadIdentity without the
+// freeze: it requires the apiserver reached through wc to report the pinned
+// identity, and on a mismatch returns an ordinary error so the caller moves to
+// the next candidate.
+//
+// Same signature as verifyPinnedWorkloadIdentity so the two are
+// interchangeable at the one call site that chooses between them.
+func (r *KairosControlPlaneReconciler) checkRecordedMemberIdentity(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, wc client.Client, via string) error {
+	if err := errIfIdentityFrozen(kcp, "use workload apiserver "+via); err != nil {
+		return err
+	}
+	pin := kcp.Annotations[WorkloadClusterUIDAnnotation]
+	if pin == "" {
+		return fmt.Errorf("verify the recorded member %s: %w", via, errWorkloadIdentityNotPinned)
+	}
+	uid, err := readWorkloadIdentity(ctx, wc, memberRequestTimeout)
+	if err != nil {
+		return fmt.Errorf("verify the recorded member %s: %w", via, err)
+	}
+	if uid != pin {
+		r.recordedMemberMismatch(kcp, log, via, uid, pin)
+		return fmt.Errorf("the recorded member %s reports workload cluster %s, not the pinned %s",
+			via, displayUID(uid), displayUID(pin))
+	}
+	return nil
 }
 
 // readLeaveThrough builds a client with build and reads the leave ConfigMap
