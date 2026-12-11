@@ -19,12 +19,18 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
+	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	bootstrapv1beta2 "github.com/kairos-io/cluster-api-provider-kairos/api/bootstrap/v1beta2"
+	"github.com/kairos-io/cluster-api-provider-kairos/internal/k0sjointoken"
 )
 
 // JoinMaterialSource resolves what one distribution needs to join a WORKER to an
@@ -142,7 +148,118 @@ func (s k0sJoinSource) WorkerJoin(ctx context.Context, req JoinRequest) (WorkerJ
 	if token == "" {
 		return WorkerJoinMaterial{}, fmt.Errorf("worker token is required for worker nodes: either WorkerTokenSecretRef, WorkerToken, TokenSecretRef, or Token must be set")
 	}
-	return WorkerJoinMaterial{Token: token}, nil
+	server, err := k0sWorkerTokenServer(ctx, s.c, req)
+	if err != nil {
+		return WorkerJoinMaterial{}, err
+	}
+	if server == "" {
+		return WorkerJoinMaterial{Token: token}, nil
+	}
+	return WorkerJoinMaterial{Token: k0sWorkerTokenForServer(ctx, token, server)}, nil
+}
+
+// k0sWorkerTokenServer returns the host:port a k0s worker token of req.Cluster
+// should name, or "" to keep the token as `k0s token create` wrote it. It only
+// ever returns an address that is in the api.sans of the cluster's k0s
+// control plane, because the worker checks the serving certificate against
+// it; the address the token was minted with, the minting member's
+// api.address, is always covered, so "" is the safe answer.
+//
+// On KubeVirt the address is the ingress of the <cluster>-control-plane-lb
+// Service, read the way the control-plane render reads it into api.sans, on
+// the Service's port. Cluster.spec.controlPlaneEndpoint is not used there: it
+// is a separate field, written by the user or the infrastructure provider,
+// and nothing makes it equal the Service address. The published kubeconfig
+// resolves its server the same way (resolveExpectedServer in the control-plane
+// controller).
+//
+// Elsewhere the address is Cluster.spec.controlPlaneEndpoint, and only when
+// every control-plane KairosConfig of the cluster is an init or join member:
+// the generic template adds the endpoint to api.sans on those, not on a single
+// one. Nothing rejects raising spec.replicas from 1 to 3, which leaves the
+// single member in place beside new join members, and a KairosConfig's
+// control-plane role is immutable, so one single member keeps the token as
+// minted: the endpoint may reach a member whose certificate does not cover it.
+//
+// A failed read is errTokenNotReady, so the worker is rendered later instead
+// of with a token chosen on a guess. Bootstrap data is rendered once, so a
+// token kept as minted for want of an address is logged.
+func k0sWorkerTokenServer(ctx context.Context, c client.Reader, req JoinRequest) (string, error) {
+	cluster := req.Cluster
+	if cluster == nil {
+		return "", nil
+	}
+	log := ctrllog.FromContext(ctx)
+
+	if isKubevirtMachine(req.Machine) {
+		host, port, err := readControlPlaneLBService(ctx, c, cluster.Namespace, fmt.Sprintf("%s-%s", cluster.Name, controlPlaneLBServiceSuffix))
+		if err != nil {
+			return "", fmt.Errorf("read the control-plane LoadBalancer Service: %v: %w", err, errTokenNotReady)
+		}
+		if host == "" {
+			log.V(2).Info("k0s worker token kept as minted: the control-plane LoadBalancer Service has no ingress address", "cluster", cluster.Name)
+			return "", nil
+		}
+		return k0sWorkerTokenServerFor(log, cluster.Name, host, port), nil
+	}
+
+	ep := cluster.Spec.ControlPlaneEndpoint
+	if !ep.IsValid() {
+		return "", nil
+	}
+	kcList := &bootstrapv1beta2.KairosConfigList{}
+	if err := c.List(ctx, kcList, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{clusterv1.ClusterNameLabel: cluster.Name}); err != nil {
+		return "", fmt.Errorf("list control-plane KairosConfigs: %v: %w", err, errTokenNotReady)
+	}
+	haMembers := 0
+	for i := range kcList.Items {
+		kc := &kcList.Items[i]
+		if kc.Spec.Role != "control-plane" {
+			continue
+		}
+		switch kc.Spec.ControlPlaneRole {
+		case bootstrapv1beta2.ControlPlaneRoleInit, bootstrapv1beta2.ControlPlaneRoleJoin:
+			haMembers++
+		default:
+			log.V(2).Info("k0s worker token kept as minted: a control-plane member is not an HA member, so its certificate may not cover the control-plane endpoint",
+				"cluster", cluster.Name, "kairosConfig", kc.Name, "controlPlaneRole", kc.Spec.ControlPlaneRole)
+			return "", nil
+		}
+	}
+	if haMembers == 0 {
+		log.V(2).Info("k0s worker token kept as minted: no HA control-plane KairosConfig, so the control-plane endpoint is not known to be in api.sans", "cluster", cluster.Name)
+		return "", nil
+	}
+	return k0sWorkerTokenServerFor(log, cluster.Name, ep.Host, ep.Port), nil
+}
+
+// k0sWorkerTokenServerFor joins host and port, or returns "" (keep the token
+// as minted) when host is neither an IP nor a DNS-1123 subdomain. Neither
+// source validates the host, and a worker cannot verify a certificate for a
+// name that is not one.
+func k0sWorkerTokenServerFor(log logr.Logger, clusterName, host string, port int32) string {
+	if net.ParseIP(host) == nil && len(validation.IsDNS1123Subdomain(host)) != 0 {
+		log.V(2).Info("k0s worker token kept as minted: the control-plane address is neither an IP nor a DNS name", "cluster", clusterName)
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(port)))
+}
+
+// k0sWorkerTokenForServer points the server of a k0s worker token at server,
+// a host:port from k0sWorkerTokenServer. `k0s token create` writes the address
+// of the controller that ran it, which on an HA control plane is one member and
+// not the virtual IP, so the worker would depend on that member staying up. A
+// token this cannot read is returned as it is; k0s reports a bad token on the
+// node, as before.
+func k0sWorkerTokenForServer(ctx context.Context, token, server string) string {
+	rewritten, err := k0sjointoken.SetServerHost(token, server)
+	if err != nil {
+		// The error never quotes the token.
+		ctrllog.FromContext(ctx).V(2).Info("k0s worker token kept as minted: its server cannot be rewritten", "reason", err.Error())
+		return token
+	}
+	return rewritten
 }
 
 // k3sJoinSource is the built-in k3s worker join source over a client.Reader. A

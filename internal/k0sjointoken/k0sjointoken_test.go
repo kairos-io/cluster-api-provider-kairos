@@ -33,6 +33,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/yaml"
 )
 
@@ -306,4 +307,90 @@ func keys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func TestSetServerHost(t *testing.T) {
+	gz := func(s string) string {
+		var b bytes.Buffer
+		w := gzip.NewWriter(&b)
+		_, _ = w.Write([]byte(s))
+		_ = w.Close()
+		return base64.StdEncoding.EncodeToString(b.Bytes())
+	}
+	workerToken := func(server string) string {
+		return gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: " + server +
+			"\n    certificate-authority-data: dGVzdC1jYQ==\ncontexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: kubelet-bootstrap\n" +
+			"users:\n- name: kubelet-bootstrap\n  user:\n    token: abcdef.0123456789abcdef\n")
+	}
+
+	tests := []struct {
+		name     string
+		in       string
+		hostPort string
+		want     string
+	}{
+		{name: "worker token on a member IP", in: workerToken("https://10.0.0.7:6443"), hostPort: "10.0.0.42:6443", want: "https://10.0.0.42:6443"},
+		{name: "port follows the endpoint", in: workerToken("https://10.0.0.7:6443"), hostPort: "vip.example.com:443", want: "https://vip.example.com:443"},
+		{name: "IPv6 endpoint", in: workerToken("https://[fd00::7]:6443"), hostPort: "[fd00::42]:6443", want: "https://[fd00::42]:6443"},
+		{name: "path is kept", in: workerToken("https://10.0.0.7:6443/k0s"), hostPort: "10.0.0.42:6443", want: "https://10.0.0.42:6443/k0s"},
+		{name: "real k0s controller token", in: string(readK0sFixture(t, "token")), hostPort: "198.51.100.1:9443", want: "https://198.51.100.1:9443"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			out, err := SetServerHost(tt.in, tt.hostPort)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			before, err := clientcmd.Load(gunzipBase64(t, tt.in))
+			g.Expect(err).ToNot(HaveOccurred())
+			after, err := clientcmd.Load(gunzipBase64(t, out))
+			g.Expect(err).ToNot(HaveOccurred())
+			cluster := after.Contexts[after.CurrentContext].Cluster
+			g.Expect(after.Clusters[cluster].Server).To(Equal(tt.want))
+
+			after.Clusters[cluster].Server = before.Clusters[cluster].Server
+			for _, c := range []*clientcmdapi.Config{before, after} {
+				for _, v := range c.Clusters {
+					v.LocationOfOrigin = ""
+				}
+				for _, v := range c.Contexts {
+					v.LocationOfOrigin = ""
+				}
+				for _, v := range c.AuthInfos {
+					v.LocationOfOrigin = ""
+				}
+			}
+			g.Expect(after).To(Equal(before), "only the server may change")
+		})
+	}
+
+	t.Run("same host and port returns the input", func(t *testing.T) {
+		g := NewWithT(t)
+		in := workerToken("https://10.0.0.42:6443")
+		out, err := SetServerHost(in, "10.0.0.42:6443")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(out).To(Equal(in))
+	})
+
+	for name, in := range map[string]string{
+		"not base64": "!!!SECRETVALUE!!!",
+		"not gzip":   base64.StdEncoding.EncodeToString([]byte("SECRETVALUE")),
+		"no context": gz("apiVersion: v1\nkind: Config\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"no server": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    certificate-authority-data: dGVzdC1jYQ==\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"server without host": workerToken("SECRETVALUE"),
+		"no CA": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"CA file path instead of data": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n    certificate-authority: /var/lib/k0s/pki/ca.crt\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+		"skips TLS verification": gz("apiVersion: v1\nkind: Config\ncurrent-context: k0s\nclusters:\n- name: k0s\n  cluster:\n    server: https://10.0.0.7:6443\n    certificate-authority-data: dGVzdC1jYQ==\n    insecure-skip-tls-verify: true\n" +
+			"contexts:\n- name: k0s\n  context:\n    cluster: k0s\n    user: u\nusers:\n- name: u\n  user:\n    token: SECRETVALUE\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			_, err := SetServerHost(in, "10.0.0.42:6443")
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).ToNot(ContainSubstring("SECRETVALUE"))
+		})
+	}
 }

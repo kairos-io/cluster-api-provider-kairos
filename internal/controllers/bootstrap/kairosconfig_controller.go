@@ -1373,27 +1373,47 @@ func (r *KairosConfigReconciler) resolveUserPassword(ctx context.Context, kairos
 }
 
 func (r *KairosConfigReconciler) getControlPlaneLBEndpoint(ctx context.Context, namespace, name string) (string, error) {
+	host, _, err := readControlPlaneLBService(ctx, r.Client, namespace, name)
+	return host, err
+}
+
+// readControlPlaneLBService returns the first ingress address of the
+// control-plane LoadBalancer Service, IP before hostname, and its first
+// non-zero port (6443 when it has none). host is "" while the Service does not
+// exist or has no ingress yet, which is not an error. getControlPlaneLBEndpoint
+// puts this host into api.sans on CAPK control planes, so k0sWorkerTokenServer
+// reads it from here too.
+//
+// Unlike controlPlaneLBEndpoint in the control-plane controller, it does not
+// fall back to spec.externalIPs. That is deliberate: this is the reader the
+// api.sans render uses, and a worker token must name an address in api.sans.
+// Change the two together or not at all.
+func readControlPlaneLBService(ctx context.Context, c client.Reader, namespace, name string) (string, int32, error) {
 	if namespace == "" || name == "" {
-		return "", nil
+		return "", 0, nil
 	}
 	service := &corev1.Service{}
-	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, service); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, service); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", nil
+			return "", 0, nil
 		}
-		return "", err
+		return "", 0, err
+	}
+	port := int32(6443)
+	for _, p := range service.Spec.Ports {
+		if p.Port != 0 {
+			port = p.Port
+			break
+		}
 	}
 	if len(service.Status.LoadBalancer.Ingress) == 0 {
-		return "", nil
+		return "", port, nil
 	}
 	ingress := service.Status.LoadBalancer.Ingress[0]
 	if ingress.IP != "" {
-		return ingress.IP, nil
+		return ingress.IP, port, nil
 	}
-	if ingress.Hostname != "" {
-		return ingress.Hostname, nil
-	}
-	return "", nil
+	return ingress.Hostname, port, nil
 }
 
 // reconcileDelete drains the owned bootstrap Secret before removing the

@@ -43,6 +43,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -180,6 +181,10 @@ func Encode(server string, caPEM []byte, tok BootstrapToken) (string, error) {
 	if err != nil {
 		return "", errors.New("encode k0s join token: cannot serialize the kubeconfig")
 	}
+	return compress(kubeconfig)
+}
+
+func compress(kubeconfig []byte) (string, error) {
 	var buf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
@@ -202,37 +207,86 @@ type Decoded struct {
 	Token  BootstrapToken
 }
 
+// load returns the kubeconfig inside an encoded k0s token and the cluster its
+// current context names. Errors never quote the input.
+func load(encoded string) (*clientcmdapi.Config, *clientcmdapi.Cluster, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return nil, nil, errors.New("decode k0s join token: not base64")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, errors.New("decode k0s join token: not gzip")
+	}
+	data, err := io.ReadAll(io.LimitReader(gz, maxKubeconfigBytes+1))
+	if err != nil {
+		return nil, nil, errors.New("decode k0s join token: corrupt gzip stream")
+	}
+	if len(data) > maxKubeconfigBytes {
+		return nil, nil, errors.New("decode k0s join token: kubeconfig too large")
+	}
+	cfg, err := clientcmd.Load(data)
+	if err != nil {
+		return nil, nil, errors.New("decode k0s join token: not a kubeconfig")
+	}
+	kctx, ok := cfg.Contexts[cfg.CurrentContext]
+	if !ok || kctx == nil {
+		return nil, nil, errors.New("decode k0s join token: no current context")
+	}
+	cluster, ok := cfg.Clusters[kctx.Cluster]
+	if !ok || cluster == nil {
+		return nil, nil, errors.New("decode k0s join token: context names an unknown cluster")
+	}
+	return cfg, cluster, nil
+}
+
+// SetServerHost returns the k0s token encoded with the host and port of its
+// server replaced by hostPort. The scheme, the path and the rest of the
+// kubeconfig are kept. It reads controller and worker tokens alike and does
+// not look at the bearer. When the server already has that host and port the
+// input is returned as it is. Errors never quote the input.
+//
+// It refuses a token that does not pin its own CA in
+// certificate-authority-data, or that skips TLS verification. Such a token
+// trusts whatever the node trusts, so pointing it at another host could hand
+// the bearer to any server holding a publicly trusted certificate for it; the
+// minted address at least names the controller that minted it.
+func SetServerHost(encoded, hostPort string) (string, error) {
+	cfg, cluster, err := load(encoded)
+	if err != nil {
+		return "", err
+	}
+	if len(cluster.CertificateAuthorityData) == 0 || cluster.InsecureSkipTLSVerify {
+		return "", errors.New("decode k0s join token: the token does not pin its own CA, so its server is not rewritten")
+	}
+	if cluster.Server == "" {
+		return "", errors.New("decode k0s join token: no server")
+	}
+	u, err := url.Parse(cluster.Server)
+	if err != nil || u.Host == "" {
+		return "", errors.New("decode k0s join token: server is not a URL")
+	}
+	if u.Host == hostPort {
+		return encoded, nil
+	}
+	u.Host = hostPort
+	cluster.Server = u.String()
+	kubeconfig, err := clientcmd.Write(*cfg)
+	if err != nil {
+		return "", errors.New("encode k0s join token: cannot serialize the kubeconfig")
+	}
+	return compress(kubeconfig)
+}
+
 // Decode reverses Encode. It also reads tokens minted by k0s itself, which is
 // how the KCP recognises a token an older init node pushed. Errors never quote
 // the input.
 func Decode(encoded string) (Decoded, error) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	cfg, cluster, err := load(encoded)
 	if err != nil {
-		return Decoded{}, errors.New("decode k0s join token: not base64")
+		return Decoded{}, err
 	}
-	gz, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return Decoded{}, errors.New("decode k0s join token: not gzip")
-	}
-	data, err := io.ReadAll(io.LimitReader(gz, maxKubeconfigBytes+1))
-	if err != nil {
-		return Decoded{}, errors.New("decode k0s join token: corrupt gzip stream")
-	}
-	if len(data) > maxKubeconfigBytes {
-		return Decoded{}, errors.New("decode k0s join token: kubeconfig too large")
-	}
-	cfg, err := clientcmd.Load(data)
-	if err != nil {
-		return Decoded{}, errors.New("decode k0s join token: not a kubeconfig")
-	}
-	kctx, ok := cfg.Contexts[cfg.CurrentContext]
-	if !ok || kctx == nil {
-		return Decoded{}, errors.New("decode k0s join token: no current context")
-	}
-	cluster, ok := cfg.Clusters[kctx.Cluster]
-	if !ok || cluster == nil {
-		return Decoded{}, errors.New("decode k0s join token: context names an unknown cluster")
-	}
+	kctx := cfg.Contexts[cfg.CurrentContext]
 	auth, ok := cfg.AuthInfos[kctx.AuthInfo]
 	if !ok || auth == nil {
 		return Decoded{}, errors.New("decode k0s join token: context names an unknown user")
