@@ -8,6 +8,52 @@ This project is pre-1.0. Alpha releases may include breaking changes; those are
 called out explicitly under **Breaking changes**. Per-scenario migration steps
 live in [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## [v0.3.0] - 2026-12-11
+
+`KairosControlPlane` can now be driven from a Cluster API ClusterClass, and
+k0s HA control planes form on infrastructure providers that publish no Machine
+addresses. The `KairosControlPlane` and `KairosControlPlaneTemplate` CRDs gain
+`spec.machineTemplate.spec.infrastructureRef`; existing objects keep working.
+See the [v0.3.0 release notes](docs/release-notes/v0.3.0.md) and
+[docs/UPGRADING.md](docs/UPGRADING.md#v023--v030).
+
+### Added
+
+- **`spec.machineTemplate.spec.infrastructureRef`** on `KairosControlPlane`
+  and `KairosControlPlaneTemplate`, the v1beta2 contract location the
+  topology controller writes (#251). It is read in preference to the
+  deprecated `spec.machineTemplate.infrastructureRef`.
+- **A ClusterClass end-to-end test** on KubeVirt, run against Cluster API's
+  topology controller (#253).
+- **`docs/MIGRATION.md`** on `clusterctl move` and the Secrets it does not
+  carry (#241).
+
+### Fixed
+
+- **k0s HA joins on providers that publish no Machine addresses**: the
+  control plane falls back to the matching Node's `InternalIP`, verified
+  against the pinned cluster identity before it is named in a join token
+  (#249). Link-local addresses are no longer named.
+- **The k0s etcd leave dials a recorded, verified member address** for such
+  Machines, in the reserved annotation
+  `controlplane.cluster.x-k8s.io/member-address` (#252).
+- **The CRDs declare only the v1beta2 contract label**, so the topology
+  controller resolves the contract the same way every time (#250).
+- **An unset `machineTemplate.infrastructureRef` is no longer serialized as
+  `{}`** (#253).
+- `golang.org/x/net` v0.64.0 for GO-2026-7051 and GO-2026-7052 (#248).
+
+### Changed
+
+- `spec.machineTemplate.infrastructureRef` is deprecated and no longer
+  required; `infrastructureRef: {}` is rejected on the next update.
+- `config/clusterctl/metadata.yaml` lists the 0.3 series (v1beta2 contract).
+- New Warning event: `RecordedMemberIdentityMismatch`.
+- The release image carries OCI labels for its source, commit and version
+  (#235); a release is published only after its files and tag are checked
+  (#236, #237).
+- The image is built with Go 1.27.5.
+
 ## [v0.2.3] - 2026-11-17
 
 A fix release for the v0.2 series. It hardens the k0s etcd leave that runs

@@ -1,6 +1,14 @@
 # Upgrading Kairos CAPI Provider
 
-## Unreleased: the etcd leave records a member address, and the annotation is reserved
+## v0.2.3 → v0.3.0
+
+Full release notes: [v0.3.0](release-notes/v0.3.0.md). Upgrade with
+`clusterctl upgrade` (both providers), or re-apply the flat manifest for
+v0.3.0. `metadata.yaml` now lists the 0.3 series, with the same v1beta2
+contract. The `KairosControlPlane` and `KairosControlPlaneTemplate` CRDs gain
+`spec.machineTemplate.spec.infrastructureRef`; no field is removed.
+
+### The etcd leave records a member address, and the annotation is reserved
 
 A control-plane `Machine` whose infrastructure provider publishes no
 `status.addresses` left the etcd leave with nowhere to dial but the
@@ -64,7 +72,7 @@ Notes:
 - Nothing is recorded while the workload identity is frozen, or before it is
   pinned. A frozen control plane makes no outbound member connections at all.
 
-## Unreleased: `machineTemplate.infrastructureRef` is deprecated
+### `machineTemplate.infrastructureRef` is deprecated
 
 `KairosControlPlane` and `KairosControlPlaneTemplate` gained
 `spec.machineTemplate.spec.infrastructureRef`, the Cluster API v1beta2
@@ -116,7 +124,7 @@ Notes:
 The deprecated field will not be removed before Cluster API removes its own
 v1beta1-contract compatibility.
 
-## Unreleased: the CRDs now declare only the v1beta2 contract
+### The CRDs now declare only the v1beta2 contract
 
 The four CRDs used to carry two Cluster API contract labels,
 `cluster.x-k8s.io/v1beta1: v1beta2` and `cluster.x-k8s.io/v1beta2: v1beta2`,
