@@ -8,6 +8,22 @@ This project is pre-1.0. Alpha releases may include breaking changes; those are
 called out explicitly under **Breaking changes**. Per-scenario migration steps
 live in [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## [v0.3.1] - 2026-12-11
+
+A fix release for the v0.3 series. See the
+[v0.3.1 release notes](docs/release-notes/v0.3.1.md) and
+[docs/UPGRADING.md](docs/UPGRADING.md#v030--v031).
+
+### Fixed
+
+- **k0s worker join tokens name a stable control-plane address** instead of
+  the member that created them (#255). On KubeVirt it is the
+  `<cluster>-control-plane-lb` Service address that the k0s `api.sans` lists;
+  elsewhere it is `Cluster.spec.controlPlaneEndpoint`, when every
+  control-plane member is an HA member. Otherwise the token is kept as minted.
+  A token without its own CA, or that skips TLS verification, is never
+  rewritten. Only workers rendered after the upgrade are affected.
+
 ## [v0.3.0] - 2026-12-11
 
 `KairosControlPlane` can now be driven from a Cluster API ClusterClass, and
