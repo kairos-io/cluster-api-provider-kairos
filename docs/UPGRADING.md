@@ -1,5 +1,69 @@
 # Upgrading Kairos CAPI Provider
 
+## Unreleased: the etcd leave records a member address, and the annotation is reserved
+
+A control-plane `Machine` whose infrastructure provider publishes no
+`status.addresses` left the etcd leave with nowhere to dial but the
+control-plane endpoint, which is the leaving member's own API server whenever
+that member holds the VIP. `status.addresses` is optional in the Cluster API
+v1beta2 contract, so this is a supported provider, not a broken one. The
+control plane now records one verified address per such Machine in
+`controlplane.cluster.x-k8s.io/member-address` and dials it, after every
+provider-published member.
+
+**Required operator action: none** on a cluster whose infrastructure provider
+publishes addresses. A record is written only for a Machine that publishes
+none, and a published address always wins outright.
+
+**Action needed only if you set that annotation yourself.** The key is now
+reserved, as the etcd-leave annotations are (KD-92): `machineTemplate.metadata`
+no longer copies it, at create or onto existing Machines. The controller writes
+it only from an address that proved it serves the pinned workload cluster, and
+writes it once, so a value already on a Machine is never replaced.
+
+Remove the key from `machineTemplate.metadata` before you upgrade, then check
+the control-plane Machines for a value the template left behind:
+
+```bash
+kubectl get machines -n <namespace> -l cluster.x-k8s.io/control-plane \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.controlplane\.cluster\.x-k8s\.io/member-address}{"\n"}{end}'
+```
+
+Remove each value you did not expect:
+
+```bash
+kubectl annotate machine -n <namespace> <machine-name> controlplane.cluster.x-k8s.io/member-address-
+```
+
+The controller writes its own verified value on the next reconcile. A value
+left in place is bounded, but not harmless:
+
+- It is never replaced, so on a Machine whose provider publishes no address it
+  permanently blocks the verified record, and that Machine's leave keeps
+  falling back to the endpoint and the roughly 15-minute
+  `EtcdMemberLeaveTimedOut` path, which is the behaviour before this release.
+- A template that put the same value on every control-plane Machine is inert
+  as a leave candidate, because an address two records claim is never a
+  candidate. It still blocks the verified record, as above.
+- A value on only one Machine is dialled. A mismatch drops it with a
+  `RecordedMemberIdentityMismatch` Warning event and does not freeze the
+  control plane, so it cannot stall a rollout, but it does cost one dial per
+  leave to an address the controller never chose.
+
+Notes:
+
+- The record never outranks the infrastructure provider. A record that
+  restates a published address is discarded, and records are tried only after
+  every published member.
+- A recorded address is never pinned as the workload identity, and a mismatch
+  on one never freezes the control plane. Only a provider-published address or
+  the endpoint does that, unchanged from the previous release.
+- The controller does not remove the annotation from a Machine that is not
+  being deleted, unlike the etcd leave's bookkeeping annotations. It is state
+  the controller writes while the Machine is healthy, not during a deletion.
+- Nothing is recorded while the workload identity is frozen, or before it is
+  pinned. A frozen control plane makes no outbound member connections at all.
+
 ## Unreleased: `machineTemplate.infrastructureRef` is deprecated
 
 `KairosControlPlane` and `KairosControlPlaneTemplate` gained
@@ -51,6 +115,7 @@ Notes:
 
 The deprecated field will not be removed before Cluster API removes its own
 v1beta1-contract compatibility.
+
 ## Unreleased: the CRDs now declare only the v1beta2 contract
 
 The four CRDs used to carry two Cluster API contract labels,
