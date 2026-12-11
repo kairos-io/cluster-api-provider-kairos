@@ -54,7 +54,7 @@ func (ginkgoKubevirtLogger) WriteString(s string) {
 // mgmtCluster is set in BeforeAll for specs in this Ordered block.
 var mgmtCluster *PreparedKindCluster
 
-var _ = Describe("Cluster API Provider Kairos", Ordered, func() {
+var _ = Describe("Cluster API Provider Kairos", Ordered, ContinueOnFailure, func() {
 	var (
 		repoRoot    string
 		workDir     string
@@ -115,6 +115,12 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, func() {
 
 		By("kubectl sanity check against management API")
 		Expect(stackEnv.KubectlAPIHealth(ctx, stackEnv.KubeconfigPath())).To(Succeed())
+
+		// Every spec needs the provider's controllers and webhooks serving, and
+		// with ContinueOnFailure or a --focus no spec can count on another having
+		// waited for them first.
+		By(fmt.Sprintf("kubectl rollout status deployment/%s -n %s", kairosControllerDeployName, kairosProviderNamespace))
+		Expect(stackEnv.KubectlRolloutDeployment(ctx, mgmtCluster.Kubeconfig, kairosProviderNamespace, kairosControllerDeployName, kairosManagerRolloutTimeout)).To(Succeed())
 	}, NodeTimeout(120*time.Minute))
 
 	AfterAll(func(ctx context.Context) {
@@ -143,9 +149,6 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, func() {
 			// becoming Ready). Keep generous.
 			wlTimeout = 45 * time.Minute
 		)
-
-		By(fmt.Sprintf("kubectl rollout status deployment/%s -n %s", kairosControllerDeployName, kairosProviderNamespace))
-		Expect(stackEnv.KubectlRolloutDeployment(ctx, mgmtCluster.Kubeconfig, kairosProviderNamespace, kairosControllerDeployName, kairosManagerRolloutTimeout)).To(Succeed())
 
 		By("installing Kairos operator (OSArtifact builds)")
 		Expect(stackEnv.InstallKairosOperator(ctx)).To(Succeed())
@@ -177,5 +180,43 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, func() {
 		// 15 min is generous after KCP-Ready; k3s already reports the node Ready
 		// at that point. Mostly here to cover kubeconfig fetch + first Node poll.
 		waitForWorkloadNodeReady(ctx, stackEnv, wlNamespace, wlClusterName, 15*time.Minute)
+	})
+
+	// kairos-io/kairos#6293: a ClusterClass can drive a KairosControlPlane. The
+	// real Cluster API topology controller generates the control plane from a
+	// KairosControlPlaneTemplate and writes the machine infrastructure reference
+	// at the v1beta2 contract's location, and the KairosControlPlane controller
+	// resolves it into an infrastructure Machine. No node boots: see
+	// clusterClassManifests.
+	It("drives a KairosControlPlane from a ClusterClass", func(ctx context.Context) {
+		Expect(mgmtCluster).NotTo(BeNil())
+
+		const (
+			ccClusterName = "e2e-clusterclass"
+			ccNamespace   = "default"
+		)
+
+		cfg, err := stackEnv.RESTConfig()
+		Expect(err).NotTo(HaveOccurred())
+		dc, err := stackEnv.DynamicClient()
+		Expect(err).NotTo(HaveOccurred())
+
+		By("applying a ClusterClass with a KairosControlPlaneTemplate on KubeVirt")
+		applyClusterClass(stackEnv, dc, cfg, ccNamespace)
+
+		By("creating a Cluster from the ClusterClass")
+		// Not deleted afterwards: the Halted VM costs nothing, and AfterAll
+		// deletes the whole management cluster, before a DeferCleanup here
+		// would even run.
+		applyTopologyCluster(ctx, stackEnv, dc, cfg, ccNamespace, ccClusterName)
+
+		By("waiting for the topology controller to report TopologyReconciled=True")
+		cpName := expectTopologyReconciled(ctx, dc, ccNamespace, ccClusterName, 5*time.Minute)
+
+		By("checking the generated KairosControlPlane uses spec.machineTemplate.spec.infrastructureRef")
+		expectGeneratedControlPlaneUsesTheV1beta2Reference(ctx, dc, ccNamespace, cpName)
+
+		By("waiting for the KairosControlPlane to create a control-plane Machine on a KubevirtMachine")
+		expectControlPlaneMachineCloned(ctx, dc, ccNamespace, ccClusterName, 5*time.Minute)
 	})
 })

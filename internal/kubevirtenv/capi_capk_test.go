@@ -58,6 +58,28 @@ func TestClusterctlInitLeavesOutWhatIsAlreadyInstalled(t *testing.T) {
 	}
 }
 
+// The e2e suite drives a ClusterClass (kairos-io/kairos#6293), and Cluster API
+// v1.13 runs the topology controller only behind its Alpha ClusterTopology gate.
+
+func TestClusterctlInitTurnsOnClusterTopology(t *testing.T) {
+	env := clusterctlInitEnv([]string{"PATH=/usr/bin", "CLUSTER_TOPOLOGY=false"})
+	if got := env[len(env)-1]; got != "CLUSTER_TOPOLOGY=true" {
+		t.Errorf("last entry = %q, want CLUSTER_TOPOLOGY=true: os/exec keeps the last value of a key, so an inherited false must come before it", got)
+	}
+	if env[0] != "PATH=/usr/bin" {
+		t.Errorf("the base environment was not kept: %q", env)
+	}
+}
+
+func TestClusterctlInitEnvDoesNotWriteIntoTheCallersSlice(t *testing.T) {
+	base := make([]string, 1, 4)
+	base[0] = "PATH=/usr/bin"
+	_ = clusterctlInitEnv(base)
+	if got := base[:cap(base)][1]; got != "" {
+		t.Errorf("clusterctlInitEnv wrote %q into spare capacity of the caller's slice", got)
+	}
+}
+
 func countInit(args []string) int {
 	n := 0
 	for _, a := range args {
