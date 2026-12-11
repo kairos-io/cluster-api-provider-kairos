@@ -238,7 +238,7 @@ type KairosControlPlaneMachineTemplate struct {
 	// must be set on a KairosControlPlane; a KairosControlPlaneTemplate may set
 	// neither, because the topology controller supplies the reference.
 	// +optional
-	InfrastructureRef corev1.ObjectReference `json:"infrastructureRef,omitempty"`
+	InfrastructureRef corev1.ObjectReference `json:"infrastructureRef,omitempty,omitzero"`
 
 	// Spec carries the fields Cluster API's v1beta2 contract places under
 	// spec.machineTemplate.spec. It exists so that a ClusterClass can drive a

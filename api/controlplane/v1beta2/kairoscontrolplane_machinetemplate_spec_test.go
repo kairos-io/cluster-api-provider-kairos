@@ -17,6 +17,7 @@ permissions and limitations under the License.
 package v1beta2
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -230,5 +231,40 @@ func TestKairosControlPlaneTemplate_Validate_AcceptsNoInfrastructureRef(t *testi
 
 	if err := tpl.validate(); err != nil {
 		t.Fatalf("a KairosControlPlaneTemplate may omit the reference, got: %v", err)
+	}
+}
+
+// An unset deprecated reference must not be serialized as `infrastructureRef: {}`.
+// omitempty never omits a struct, so without omitzero every mutating webhook
+// round trip wrote the empty key back: onto each KairosControlPlane that uses
+// only the v1beta2 reference, and onto each KairosControlPlaneTemplate, from
+// which Cluster API's topology controller then copied it into the control
+// plane it generates. The e2e ClusterClass scenario found it
+// (kairos-io/kairos#6293).
+func TestMachineTemplate_UnsetLegacyRefIsNotSerialized(t *testing.T) {
+	for name, mt := range map[string]KairosControlPlaneMachineTemplate{
+		"v1beta2 reference only":    {Spec: KairosControlPlaneMachineTemplateSpec{InfrastructureRef: contractRef("KubevirtMachineTemplate", "cp")}},
+		"neither, as on a template": {},
+	} {
+		b, err := json.Marshal(mt)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", name, err)
+		}
+		if _, ok := got["infrastructureRef"]; ok {
+			t.Errorf("%s: the unset deprecated reference was serialized: %s", name, b)
+		}
+	}
+
+	set := KairosControlPlaneMachineTemplate{InfrastructureRef: corev1.ObjectReference{Kind: "KubevirtMachineTemplate", Name: "cp"}}
+	b, err := json.Marshal(set)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"infrastructureRef":{"kind":"KubevirtMachineTemplate","name":"cp"}`) {
+		t.Errorf("a set deprecated reference must still be serialized: %s", b)
 	}
 }
