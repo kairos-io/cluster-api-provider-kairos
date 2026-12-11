@@ -299,6 +299,14 @@ func TestVerifyK0sJoinServerVia(t *testing.T) {
 			wantReason: "reports workload cluster cluster-b, not the pinned cluster-a",
 		},
 		{
+			// Nothing a workload apiserver returns is copied verbatim into a
+			// log line or an Event message (ADR 0015).
+			name:       "a malformed UID from the member is not echoed",
+			pin:        "cluster-a",
+			memberUID:  "not a uid <script>",
+			wantReason: "reports workload cluster " + identityMalformed,
+		},
+		{
 			name:       "the member cannot be reached",
 			pin:        "cluster-a",
 			buildFails: true,

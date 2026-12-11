@@ -324,10 +324,15 @@ func (r *KairosControlPlaneReconciler) verifyK0sJoinServerVia(ctx context.Contex
 		return fmt.Sprintf("the only live control-plane member (%s), known from its Node, did not answer a verified identity read: %v", host, err)
 	}
 	if uid != pin {
+		// The observed value comes from an apiserver this controller has just
+		// refused to trust, and it ends up in a log line and, through the
+		// caller, in an Event message. ADR 0015's rule is that nothing a
+		// workload apiserver returns is copied verbatim into either, so both
+		// go through displayUID.
 		log.Info("A control-plane member known from its Node reports another cluster; not issuing a join token through it",
-			"member", host, "observed", uid, "pinned", pin)
+			"member", host, "observed", displayUID(uid), "pinned", displayUID(pin))
 		return fmt.Sprintf("the only live control-plane member (%s) is known from its Node and reports workload cluster %s, not the pinned %s",
-			host, uid, pin)
+			host, displayUID(uid), displayUID(pin))
 	}
 	log.V(4).Info("Verified a node-sourced control-plane member before issuing a join token through it", "member", host)
 	return ""
