@@ -207,7 +207,7 @@ func TestLeaveCandidateIPs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			machines := append([]*clusterv1.Machine{tc.target}, tc.machines...)
-			g.Expect(leaveCandidateIPs(machines, tc.target, exclude...)).To(Equal(tc.want))
+			g.Expect(leaveCandidateAddrs(machines, tc.target, exclude...)).To(Equal(tc.want))
 		})
 	}
 }
@@ -363,4 +363,16 @@ func TestReconcileMemberLeave_NeverDialsTheLeaverOrTheEndpointHost(t *testing.T)
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(members.dialed).To(Equal([]string{"10.0.0.11", "10.0.0.12"}))
 	assertNoLeaveCM(g, leaver)
+}
+
+// leaveCandidateAddrs is leaveCandidateIPs reduced to the addresses, for the
+// table above, which predates provenance and asserts ordering only. The
+// provenance rules have their own table in ha_leave_member_record_test.go.
+func leaveCandidateAddrs(machines []*clusterv1.Machine, target *clusterv1.Machine, exclude ...string) []string {
+	cands := leaveCandidateIPs(machines, target, exclude...)
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.ip)
+	}
+	return out
 }

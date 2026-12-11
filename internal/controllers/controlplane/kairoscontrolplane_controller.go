@@ -76,6 +76,13 @@ type KairosControlPlaneReconciler struct {
 	identityMu        sync.Mutex
 	identityCheckedAt map[string]time.Time
 
+	// memberAddressMu guards memberAddressCheckedAt, the in-memory rate limit
+	// of the probe that fills a missing member-address record (KD-98 PR-2,
+	// ha_leave_member_record.go). A probe that fails writes nothing, so
+	// without a limit it would repeat on every pass.
+	memberAddressMu        sync.Mutex
+	memberAddressCheckedAt map[string]time.Time
+
 	// orphanMu guards orphanCheckedAt, the in-memory rate limit of the orphan
 	// etcd-member check (ADR 0015 PR-3, ha_etcd_orphans.go).
 	orphanMu        sync.Mutex
@@ -684,6 +691,17 @@ func (r *KairosControlPlaneReconciler) reconcileMachines(ctx context.Context, lo
 		log.Info("Holding control-plane membership changes until the workload cluster identity is pinned", "reason", identity.hold)
 		return ctrl.Result{RequeueAfter: joinerGateRequeueAfter}, nil
 	}
+
+	// KD-98 PR-2: record the member address of any control-plane Machine whose
+	// infrastructure provider published none, so the etcd-leave sweep below has
+	// a member to dial instead of falling back to the control-plane endpoint,
+	// which is the leaving member's own apiserver whenever it holds the VIP.
+	//
+	// After the identity reconcile, because the record is only written from an
+	// address that proved it serves the pinned cluster, and before the leave
+	// sweep, so a record taken this pass is available to it. Never fatal: a
+	// Machine with no record keeps today's behaviour.
+	r.reconcileMemberAddresses(ctx, log, kcp, cluster, machines)
 
 	// HA (ADR 0005 §E.3): before any scale/rollout math, progress the etcd-leave
 	// pre-terminate handshake for every owned control-plane Machine that is

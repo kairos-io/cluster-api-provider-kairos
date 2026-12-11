@@ -208,7 +208,7 @@ The freeze is sticky on purpose: it never clears by itself, because the two clus
    kubectl get kairoscontrolplane <name> -n <namespace> -o jsonpath='{.metadata.annotations}'
    kubectl describe kairoscontrolplane <name> -n <namespace>   # the Warning event
    ```
-2. **Read the identity through every control-plane member, not only through the endpoint.** Two clusters elect two VIP holders, so the endpoint alone proves nothing. With the workload kubeconfig, address each member's API server by the IP its Machine reports (`kubectl get machines -n <namespace> -l cluster.x-k8s.io/control-plane -o yaml`, `status.addresses`); TLS is still verified against the cluster CA:
+2. **Read the identity through every control-plane member, not only through the endpoint.** Two clusters elect two VIP holders, so the endpoint alone proves nothing. With the workload kubeconfig, address each member's API server by the IP its Machine reports (`kubectl get machines -n <namespace> -l cluster.x-k8s.io/control-plane -o yaml`, `status.addresses`); TLS is still verified against the cluster CA. On an infrastructure provider that publishes no addresses, `status.addresses` is empty: read the controller's own record instead, `kubectl get machines -n <namespace> -l cluster.x-k8s.io/control-plane -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.controlplane\.cluster\.x-k8s\.io/member-address}{"\n"}{end}'`, or take the addresses from `kubectl get nodes -o wide` in the workload cluster:
    ```bash
    clusterctl get kubeconfig <cluster> -n <namespace> > workload.kubeconfig
    for ip in <member-ip> ...; do

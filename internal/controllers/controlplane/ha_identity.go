@@ -156,6 +156,13 @@ type identityObservation struct {
 	via string
 	uid string
 	err error
+	// viaRecord marks an observation through an address that came from the
+	// member-address record rather than from Machine.status.addresses. Such an
+	// observation never freezes the control plane: the node chose which
+	// address was offered, and the freeze needs an operator to clear, so a
+	// freezing comparison there is a denial of service any one member could
+	// summon (ADR 0014 as amended, KD-98 PR-2).
+	viaRecord bool
 }
 
 // workloadIdentityFrozen reports whether the freeze is in place on kcp, and
@@ -251,9 +258,17 @@ func (r *KairosControlPlaneReconciler) reconcileWorkloadIdentity(ctx context.Con
 			continue
 		}
 		answered = true
-		if o.uid != pin {
-			return frozenGate(kcp, r.tripIdentityFreeze(ctx, log, kcp, o.uid, o.via, pin, "")), nil
+		if o.uid == pin {
+			continue
 		}
+		if o.viaRecord {
+			// Not a cluster-swap signal: this address is one a node offered,
+			// and it has just failed the check that would let it be used. Drop
+			// it loudly instead of freezing the control plane.
+			r.recordedMemberMismatch(kcp, log, o.via, o.uid, pin)
+			continue
+		}
+		return frozenGate(kcp, r.tripIdentityFreeze(ctx, log, kcp, o.uid, o.via, pin, "")), nil
 	}
 	if answered {
 		r.markIdentityChecked(kcp)
@@ -270,6 +285,18 @@ func (r *KairosControlPlaneReconciler) pinWorkloadIdentity(ctx context.Context, 
 	var answered []identityObservation
 	var failures []string
 	for _, o := range obs {
+		// The pin is established from management-provenance paths only: the
+		// control-plane endpoint and the members the infrastructure provider
+		// published. A record-sourced address is one a node offered, and here
+		// there is no pin yet to have verified it against, so it must neither
+		// become the pin nor freeze the control plane by disagreeing with it.
+		//
+		// Reachable even though a record is only written while a pin exists: an
+		// operator clearing the annotation to re-pin leaves the records in
+		// place.
+		if o.viaRecord {
+			continue
+		}
 		if o.err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", o.via, o.err))
 			continue
@@ -356,14 +383,14 @@ func (r *KairosControlPlaneReconciler) observeWorkloadIdentity(ctx context.Conte
 	if factory == nil {
 		factory = r.defaultMemberClient
 	}
-	for _, ip := range leaveCandidateIPs(machines, &clusterv1.Machine{}, leaveExcludedHosts(kcp, cluster)...) {
-		wc, err := factory(ctx, cluster, ip)
+	for _, cand := range leaveCandidateIPs(machines, &clusterv1.Machine{}, leaveExcludedHosts(kcp, cluster)...) {
+		wc, err := factory(ctx, cluster, cand.ip)
 		if err != nil {
-			out = append(out, identityObservation{via: ip, err: fmt.Errorf("build client: %w", err)})
+			out = append(out, identityObservation{via: cand.ip, viaRecord: cand.viaRecord, err: fmt.Errorf("build client: %w", err)})
 			continue
 		}
 		uid, err := readWorkloadIdentity(ctx, wc, memberRequestTimeout)
-		out = append(out, identityObservation{via: ip, uid: uid, err: err})
+		out = append(out, identityObservation{via: cand.ip, viaRecord: cand.viaRecord, uid: uid, err: err})
 	}
 	for _, o := range out {
 		if o.err != nil {
@@ -618,4 +645,19 @@ func (r *KairosControlPlaneReconciler) forgetIdentityCheck(kcp *controlplanev1be
 	r.identityMu.Lock()
 	defer r.identityMu.Unlock()
 	delete(r.identityCheckedAt, identityCheckKey(kcp))
+}
+
+// recordedMemberMismatch reports an address from the member-address record
+// that answered for another cluster. It is a Warning event and a log line, not
+// a freeze: see identityObservation.viaRecord.
+func (r *KairosControlPlaneReconciler) recordedMemberMismatch(kcp *controlplanev1beta2.KairosControlPlane, log logr.Logger, via, uid, pin string) {
+	log.Info("A recorded control-plane member address reports another cluster; dropping it from the etcd-leave candidates",
+		"member", via, "observed", displayUID(uid), "pinned", displayUID(pin))
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(kcp, corev1.EventTypeWarning, "RecordedMemberIdentityMismatch",
+		"The recorded member address %s reports workload cluster %s, not the pinned %s. It is not used for etcd-leave traffic. "+
+			"The control plane is NOT frozen, because that address was offered by a node rather than published by the "+
+			"infrastructure provider.", via, displayUID(uid), displayUID(pin))
 }

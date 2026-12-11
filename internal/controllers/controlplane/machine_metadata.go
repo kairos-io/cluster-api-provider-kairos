@@ -61,6 +61,11 @@ func controlPlaneMachineLabels(kcp *controlplanev1beta2.KairosControlPlane, clus
 //
 //   - renderedNodeNameAnnotation is the node name the etcd leave looks the
 //     member up by (KD-91).
+//   - memberAddressAnnotation is the address the etcd leave dials a member at
+//     when its infrastructure provider published none (KD-98 PR-2). From the
+//     template it would put one value on every Machine and so choose where the
+//     KCP dials, which is a worse KD-92: the controller only ever writes an
+//     address that proved it serves the pinned cluster.
 //   - The etcd-leave pre-terminate hook is stamped only on k0s HA Machines and
 //     removed once the leave is done. From the template it would hook k3s and
 //     single-node Machines, and be put back after each removal, so the
@@ -73,6 +78,7 @@ func controlPlaneMachineLabels(kcp *controlplanev1beta2.KairosControlPlane, clus
 //     to the delegation to k0s.
 var reservedMachineAnnotations = map[string]bool{
 	renderedNodeNameAnnotation:           true,
+	memberAddressAnnotation:              true,
 	etcdLeaveHookAnnotation():            true,
 	etcdLeaveRequestedAtAnnotation:       true,
 	etcdLeaveUnreachableSinceAnnotation:  true,
