@@ -1,5 +1,35 @@
 # Upgrading Kairos CAPI Provider
 
+## Unreleased: the CRDs now declare only the v1beta2 contract
+
+The four CRDs used to carry two Cluster API contract labels,
+`cluster.x-k8s.io/v1beta1: v1beta2` and `cluster.x-k8s.io/v1beta2: v1beta2`,
+so that an older Cluster API core could resolve our object references. They
+now carry only the v1beta2 one, which is the contract
+`config/clusterctl/metadata.yaml` has declared for every release series.
+
+**Why.** Two labels whose value is the same API version make the contract
+ambiguous. Cluster API's topology (ClusterClass) controller resolves a control
+plane's contract with `GetContractVersionForVersion`, which ranges over the
+CRD's label map and returns on the first key whose value matches the object's
+version. With both labels present the answer was whichever key Go's randomised
+map iteration reached first, and the topology path resolves it several times
+per reconcile, so a read could take the v1beta1 path while a write in the same
+reconcile took the v1beta2 path. Every other Cluster API controller uses a
+different, deterministic resolver that always answered v1beta2, which is why
+nothing outside ClusterClass and `clusterctl describe --show-templates` ever
+saw it.
+
+**Required operator action: none,** for any supported management cluster. The
+label this removes only matters to a Cluster API core older than v1.11, and
+this provider requires v1.13.4 or later. `clusterctl upgrade`, `make deploy`
+and the flat manifest all apply the new label set.
+
+If you install CRDs by hand, keep using `kustomize build config/crd` rather
+than `kubectl apply -f config/crd/bases/`: the generated bases still carry no
+contract label at all, and without one Cluster API core cannot resolve this
+provider's references.
+
 ## Any version: providers registered as `kairos` in `clusterctl.yaml`
 
 The provider is registered upstream as `kairos-io`, and the install docs now

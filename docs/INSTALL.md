@@ -189,7 +189,7 @@ This installs CRDs, RBAC, webhooks, and the controller to the `kairos-capi-syste
 IMG=MY_REGISTRY/cluster-api-provider-kairos:dev make deploy
 ```
 
-**CRD installation note**: `make deploy` runs `kustomize edit set image` in `config/manager`, which rewrites `config/manager/kustomization.yaml` in your checkout, and then `kustomize build config/default | kubectl apply -f -`. `config/default` includes `config/crd`, which adds the `cluster.x-k8s.io/v1beta1: v1beta2` and `cluster.x-k8s.io/v1beta2: v1beta2` contract labels. CAPI core needs those labels to resolve this provider's object references. The generated CRDs in `config/crd/bases/` do not carry them, so applying them directly with `kubectl apply -f config/crd/bases/` leaves CAPI core unable to resolve the references; see [UPGRADING.md](UPGRADING.md). Use `make deploy`, or `kustomize build config/crd | kubectl apply -f -`.
+**CRD installation note**: `make deploy` runs `kustomize edit set image` in `config/manager`, which rewrites `config/manager/kustomization.yaml` in your checkout, and then `kustomize build config/default | kubectl apply -f -`. `config/default` includes `config/crd`, which adds the `cluster.x-k8s.io/v1beta2: v1beta2` contract label. CAPI core needs that label to resolve this provider's object references. The generated CRDs in `config/crd/bases/` do not carry it, so applying them directly with `kubectl apply -f config/crd/bases/` leaves CAPI core unable to resolve the references; see [UPGRADING.md](UPGRADING.md). Use `make deploy`, or `kustomize build config/crd | kubectl apply -f -`.
 
 ### Run the controller on your host (optional)
 
