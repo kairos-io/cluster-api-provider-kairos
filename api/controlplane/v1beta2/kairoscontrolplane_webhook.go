@@ -142,7 +142,57 @@ func (*kairosControlPlaneValidator) ValidateDelete(_ context.Context, r *KairosC
 
 // validateWithWarnings runs validate() and also collects non-blocking warnings.
 func (r *KairosControlPlane) validateWithWarnings() (admission.Warnings, error) {
-	return warnVIPOnSingleReplica(&r.Spec, "spec"), r.validate()
+	warnings := warnVIPOnSingleReplica(&r.Spec, "spec")
+	warnings = append(warnings, warnBothInfrastructureRefs(r)...)
+	return warnings, r.validate()
+}
+
+// validateInfrastructureRefPresent requires one of the two machine
+// infrastructure template references on a KairosControlPlane.
+//
+// The CEL rule on KairosControlPlane.Spec enforces the same thing as the
+// structural floor; this carries the message that names the migration. Both
+// exist deliberately: the CEL rule holds when the webhook is not in the path,
+// and the webhook explains what to set.
+//
+// KairosControlPlaneTemplate does NOT get this rule even though it reuses
+// KairosControlPlaneSpec. On a template, no reference is the correct state:
+// Cluster API's topology controller supplies it when it generates the
+// KairosControlPlane. Same kind-scoping as the KD-88 identity rules.
+func validateInfrastructureRefPresent(t KairosControlPlaneMachineTemplate, p *field.Path) field.ErrorList {
+	if t.ResolvedInfrastructureRef().IsDefined() {
+		return nil
+	}
+	return field.ErrorList{field.Required(p.Child("spec", "infrastructureRef"),
+		"a machine infrastructure template is required: set spec.machineTemplate.spec.infrastructureRef "+
+			"(apiGroup, kind, name). The deprecated spec.machineTemplate.infrastructureRef is still accepted, "+
+			"but Cluster API's topology controller only writes the former, so a ClusterClass cannot use it")}
+}
+
+// warnBothInfrastructureRefs warns when both references are set AND they name
+// different templates, because then only one of them is in effect: the
+// controller reads spec.machineTemplate.spec.infrastructureRef in preference.
+//
+// Both being set is normal and is not warned about on its own. A
+// KairosControlPlane that the topology controller generated from a
+// KairosControlPlaneTemplate carrying a legacy reference has both, because the
+// topology writes the new path and never clears the legacy one it copied from
+// the template's spec. That is exactly why the rule is "at least one" rather
+// than "exactly one", and why this is a warning rather than a rejection.
+func warnBothInfrastructureRefs(r *KairosControlPlane) admission.Warnings {
+	if r == nil || !r.Spec.MachineTemplate.HasBothInfrastructureRefs() {
+		return nil
+	}
+	in := r.Spec.MachineTemplate.Spec.InfrastructureRef
+	legacy := r.Spec.MachineTemplate.InfrastructureRef
+	if in.Kind == legacy.Kind && in.Name == legacy.Name {
+		return nil
+	}
+	return admission.Warnings{fmt.Sprintf(
+		"spec.machineTemplate.spec.infrastructureRef (%s/%s) and the deprecated "+
+			"spec.machineTemplate.infrastructureRef (%s/%s) name different templates. Only the former is used. "+
+			"Remove the deprecated field, or set both to the same template.",
+		in.Kind, in.Name, legacy.Kind, legacy.Name)}
 }
 
 // warnDistributionChange warns, without rejecting, when an update changes
@@ -254,8 +304,14 @@ func (r *KairosControlPlane) validate() error {
 
 	allErrs = append(allErrs, validateHA(r.Spec.HA, field.NewPath("spec", "ha"))...)
 	allErrs = append(allErrs, validateSSHFallback(r.Spec.SSHFallback, r.Namespace, field.NewPath("spec", "sshFallback"))...)
+	// Legacy-only: the v1beta2 reference form carries no namespace, so a
+	// reference through machineTemplate.spec.infrastructureRef is in this
+	// object's own namespace by construction. The rule is kept, not dropped,
+	// because the deprecated field is still accepted.
 	allErrs = append(allErrs, validateInfrastructureRefNamespace(r.Spec.MachineTemplate.InfrastructureRef.Namespace, r.Namespace,
 		field.NewPath("spec", "machineTemplate", "infrastructureRef", "namespace"))...)
+	allErrs = append(allErrs, validateInfrastructureRefPresent(r.Spec.MachineTemplate,
+		field.NewPath("spec", "machineTemplate"))...)
 
 	if len(allErrs) > 0 {
 		return errors.NewInvalid(

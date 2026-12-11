@@ -47,9 +47,24 @@ func CloneInfrastructureMachine(ctx context.Context, c client.Client, scheme *ru
 		return nil, fmt.Errorf("failed to get infrastructure template: %w", err)
 	}
 
-	// Clone based on infrastructure provider type
-	// Normalize the Kind to handle potential case variations
-	kind := templateRef.Kind
+	return CloneInfrastructureMachineFromTemplate(ctx, c, scheme, templateObj, machineName, namespace, labels, annotations)
+}
+
+// CloneInfrastructureMachineFromTemplate clones an already-fetched
+// <Kind>MachineTemplate into the <Kind>Machine the CAPI contract pairs it with.
+//
+// It takes the object rather than a reference because the v1beta2 contract's
+// reference form (apiGroup/kind/name, no version) cannot be turned into a
+// GroupVersionKind without reading the referenced CRD's contract labels. The
+// caller resolves the reference however its own field says to, and this works
+// from the result either way.
+func CloneInfrastructureMachineFromTemplate(ctx context.Context, c client.Client, scheme *runtime.Scheme, templateObj *unstructured.Unstructured, machineName, namespace string, labels, annotations map[string]string) (client.Object, error) {
+	logger := log.FromContext(ctx)
+
+	// Clone based on infrastructure provider type. The kind comes from the
+	// object itself, which is authoritative: the same reason the generic case
+	// below takes group and version from it.
+	kind := templateObj.GetKind()
 	logger.Info("Processing infrastructure template", "kind", kind)
 
 	switch kind {

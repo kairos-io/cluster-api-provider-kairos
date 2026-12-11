@@ -40,7 +40,12 @@ import (
 // Kubernetes only collects an object once *every* owner is gone, so a template
 // shared by two clusters survives the deletion of the first.
 func (r *KairosControlPlaneReconciler) reconcileTemplateOwnerRefs(ctx context.Context, kcp *controlplanev1beta2.KairosControlPlane, cluster *clusterv1.Cluster) error {
-	refs := []corev1.ObjectReference{kcp.Spec.MachineTemplate.InfrastructureRef}
+	var refs []corev1.ObjectReference
+	if machineRef, err := r.infraTemplateObjectRef(ctx, kcp); err != nil {
+		return err
+	} else if machineRef.Name != "" {
+		refs = append(refs, machineRef)
+	}
 
 	// The bootstrap template reference carries only a name in the common case;
 	// fill in this provider's own group/version/kind so it resolves like any
