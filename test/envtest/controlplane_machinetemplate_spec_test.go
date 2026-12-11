@@ -152,8 +152,13 @@ func TestMachineTemplateSpec_InfrastructureRefRoundTrips(t *testing.T) {
 	g.Expect(c.Create(ctx, kcp)).To(Succeed(),
 		"a KairosControlPlane with only machineTemplate.spec.infrastructureRef must be admitted")
 
+	// The client startKCPEnvtest hands back is the manager's, which reads
+	// through an informer cache, so a read straight after a create can miss
+	// until the cache catches up. Under the full suite it does.
 	got := &controlplanev1beta2.KairosControlPlane{}
-	g.Expect(c.Get(ctx, types.NamespacedName{Name: "kd99-kcp", Namespace: nsName}, got)).To(Succeed())
+	g.Eventually(func() error {
+		return c.Get(ctx, types.NamespacedName{Name: "kd99-kcp", Namespace: nsName}, got)
+	}, 20*time.Second, 250*time.Millisecond).Should(Succeed())
 
 	ref := got.Spec.MachineTemplate.Spec.InfrastructureRef
 	g.Expect(ref.APIGroup).To(Equal(testInfraGroup), "apiGroup was pruned")
