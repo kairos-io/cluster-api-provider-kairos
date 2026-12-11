@@ -225,9 +225,10 @@ func makeThirdPartyInfraMachine(kind, name, namespace string, addresses []map[st
 }
 
 // An infrastructure provider with no case of its own must go through the generic
-// contract path: read the contract-mandated status.addresses, and report "no IP"
-// without an error when there is none. Previously this returned "unsupported
-// infrastructure provider", which turned a healthy control plane into a failure.
+// contract path: read status.addresses, which the contract makes optional, and
+// report "no IP" without an error when there is none. Previously this returned
+// "unsupported infrastructure provider", which turned a healthy control plane
+// into a failure.
 func TestGetNodeIP_UnknownProviderUsesContractAddresses(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = bootstrapv1beta2.AddToScheme(scheme)
