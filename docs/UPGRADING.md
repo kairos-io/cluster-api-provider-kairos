@@ -1,5 +1,27 @@
 # Upgrading Kairos CAPI Provider
 
+## v0.3.0 → v0.3.1
+
+Full release notes: [v0.3.1](release-notes/v0.3.1.md). Upgrade with
+`clusterctl upgrade` (both providers), or re-apply the flat manifest for
+v0.3.1. No CRD changes.
+
+### k0s worker tokens name the control-plane endpoint
+
+The bootstrap controller now rewrites the server in a k0s worker join token
+from the control-plane member that created it to a stable address the serving
+certificate covers: the `<cluster>-control-plane-lb` Service address on
+KubeVirt, and `Cluster.spec.controlPlaneEndpoint` elsewhere when every
+control-plane member is an HA member. In every other case the token is kept as
+minted, as before.
+
+**Required operator action: none.**
+
+**Existing workers are not changed.** Bootstrap data is rendered once per
+Machine, so only workers created after the upgrade get the new token. To move
+existing k0s workers on an HA control plane off a single member, replace them,
+for example with a `MachineDeployment` rollout.
+
 ## v0.2.3 → v0.3.0
 
 Full release notes: [v0.3.0](release-notes/v0.3.0.md). Upgrade with
