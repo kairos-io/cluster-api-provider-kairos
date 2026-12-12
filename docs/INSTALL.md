@@ -169,7 +169,7 @@ Use this if you are hacking on the provider itself.
 
 ### Prerequisites
 
-- Go toolchain 1.26.4 or later (the `go` directive in `go.mod`). The v0.3.1 release image is built with Go 1.27.5.
+- Go toolchain 1.26.7 or later (the `go` directive in `go.mod`). The v0.3.1 release image is built with Go 1.27.5.
 - A Kubernetes cluster acting as the management cluster.
 - cert-manager and Cluster API core installed (same as Path 2).
 - `kubectl` configured to use the management cluster.
