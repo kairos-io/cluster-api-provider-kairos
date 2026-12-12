@@ -1,12 +1,12 @@
 # Testing
 
-Last verified against: provider v0.1.3. The Go toolchain used was not recorded; `go.mod` requires 1.26.4 or later.
+Last verified against: provider v0.1.3. The Go toolchain used was not recorded; `go.mod` requires 1.26.7 or later.
 
 See [Install guide](INSTALL.md) for development install.
 
 ## Prerequisites
 
-- Go toolchain 1.26.4 or later (the `go` directive in `go.mod`). The v0.3.1 release image is built with Go 1.27.5.
+- Go toolchain 1.26.7 or later (the `go` directive in `go.mod`). The v0.3.1 release image is built with Go 1.27.5.
 
 ## Unit tests
 
