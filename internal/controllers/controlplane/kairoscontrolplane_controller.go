@@ -56,6 +56,13 @@ type KairosControlPlaneReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 
+	// APIReader reads straight from the API server, bypassing the cache. The
+	// template-ownership step reads a ClusterClass through it, so that only
+	// get permission is needed and a missing permission fails the reconcile
+	// instead of leaving it waiting on an informer that never syncs. nil falls
+	// back to Client (unit tests).
+	APIReader client.Reader
+
 	// WorkloadClientFactory builds a client for the workload cluster from its
 	// `<cluster>-kubeconfig` Secret. It backs the etcd-leave handshake (ADR 0005
 	// §E.3), which must reach the workload apiserver. nil → defaultWorkloadClient;
@@ -133,6 +140,7 @@ const kubeconfigReadyTimeout = controlplanev1beta2.KubeconfigReadyTimeout
 //+kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=kairoscontrolplanes/finalizers,verbs=update
 //+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;machines,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters/status;machines/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusterclasses,verbs=get
 //+kubebuilder:rbac:groups=bootstrap.cluster.x-k8s.io,resources=kairosconfigs;kairosconfigtemplates,verbs=get;list;watch;create;update;patch;delete
 // Infrastructure-provider access (KD-6: enumerated, no resource wildcard).
 // We clone an infra Machine from its *MachineTemplate (get on the templates),
@@ -357,10 +365,12 @@ func (r *KairosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	// Make the referenced templates owned by the Cluster so `clusterctl move`
-	// carries them; without it a moved control plane lands on the target naming
-	// templates that stayed behind. Done before any machine work so a template
-	// is owned from the first reconcile, not only once a clone happens.
+	// Make the referenced templates owned by the Cluster, or by its
+	// ClusterClass for a template the Clusters of a class share, so
+	// `clusterctl move` carries them; without it a moved control plane lands
+	// on the target naming templates that stayed behind. Done before any
+	// machine work so a template is owned from the first reconcile, not only
+	// once a clone happens.
 	if err := r.reconcileTemplateOwnerRefs(ctx, kcp, cluster); err != nil {
 		return ctrl.Result{}, err
 	}
