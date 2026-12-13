@@ -99,7 +99,7 @@ func (r *KairosControlPlaneReconciler) resolveInfraTemplate(ctx context.Context,
 // A reference that cannot be resolved is not this path's error to report. It
 // returns an empty reference, the caller skips it, and the clone path reports
 // the same problem with far better context. That mirrors what
-// ensureTemplateOwnedByCluster already does for a template whose object or CRD
+// ensureTemplateOwned already does for a template whose object or CRD
 // is absent.
 func (r *KairosControlPlaneReconciler) infraTemplateObjectRef(ctx context.Context, kcp *controlplanev1beta2.KairosControlPlane) (corev1.ObjectReference, error) {
 	ref := kcp.Spec.MachineTemplate.ResolvedInfrastructureRef()

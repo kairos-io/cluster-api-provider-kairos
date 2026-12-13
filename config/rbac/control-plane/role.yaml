@@ -48,6 +48,12 @@ rules:
 - apiGroups:
   - cluster.x-k8s.io
   resources:
+  - clusterclasses
+  verbs:
+  - get
+- apiGroups:
+  - cluster.x-k8s.io
+  resources:
   - clusters
   - machines
   verbs:

@@ -192,8 +192,9 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, ContinueOnFailure, func
 		Expect(mgmtCluster).NotTo(BeNil())
 
 		const (
-			ccClusterName = "e2e-clusterclass"
-			ccNamespace   = "default"
+			ccClusterName       = "e2e-clusterclass"
+			ccSecondClusterName = "e2e-clusterclass-2"
+			ccNamespace         = "default"
 		)
 
 		cfg, err := stackEnv.RESTConfig()
@@ -205,9 +206,6 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, ContinueOnFailure, func
 		applyClusterClass(stackEnv, dc, cfg, ccNamespace)
 
 		By("creating a Cluster from the ClusterClass")
-		// Not deleted afterwards: the Halted VM costs nothing, and AfterAll
-		// deletes the whole management cluster, before a DeferCleanup here
-		// would even run.
 		applyTopologyCluster(ctx, stackEnv, dc, cfg, ccNamespace, ccClusterName)
 
 		By("waiting for the topology controller to report TopologyReconciled=True")
@@ -218,5 +216,27 @@ var _ = Describe("Cluster API Provider Kairos", Ordered, ContinueOnFailure, func
 
 		By("waiting for the KairosControlPlane to create a control-plane Machine on a KubevirtMachine")
 		expectControlPlaneMachineCloned(ctx, dc, ccNamespace, ccClusterName, 5*time.Minute)
+
+		// kairos-io/kairos#6336: the KairosConfigTemplate named inside the
+		// KairosControlPlaneTemplate is shared by every Cluster of the class.
+		// It must be owned by the ClusterClass, so deleting the first Cluster
+		// does not delete it and a second Cluster of the class still gets a
+		// control-plane Machine.
+		By("checking the class's KairosConfigTemplate is owned by the ClusterClass")
+		expectSharedConfigTemplateOwnedByClass(ctx, dc, ccNamespace, 2*time.Minute)
+
+		By("deleting the first Cluster of the class")
+		deleteTopologyCluster(ctx, dc, ccNamespace, ccClusterName, 10*time.Minute)
+
+		By("checking the class's KairosConfigTemplate survived")
+		expectSharedConfigTemplateSurvives(ctx, dc, ccNamespace)
+
+		By("creating a second Cluster from the same ClusterClass")
+		// Not deleted afterwards: the Halted VM costs nothing, and AfterAll
+		// deletes the whole management cluster, before a DeferCleanup here
+		// would even run.
+		applyTopologyCluster(ctx, stackEnv, dc, cfg, ccNamespace, ccSecondClusterName)
+		expectTopologyReconciled(ctx, dc, ccNamespace, ccSecondClusterName, 5*time.Minute)
+		expectControlPlaneMachineCloned(ctx, dc, ccNamespace, ccSecondClusterName, 5*time.Minute)
 	})
 })

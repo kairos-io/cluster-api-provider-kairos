@@ -654,6 +654,14 @@ The control plane makes the owning `Cluster` an owner of the templates it refere
 - It applies to templates whose kind ends in `Template`, in the Cluster's own namespace. A template that does not exist yet is skipped on that reconcile.
 - Kubernetes deletes an object once all of its owners are gone. Deleting the last Cluster that owns a template therefore deletes the template. A template shared by several Clusters stays until the last of them is deleted.
 
+For a Cluster built from a ClusterClass (`spec.topology`), the owner depends on whether the topology controller cloned the template for that Cluster:
+
+- A clone, which carries the `topology.cluster.x-k8s.io/owned` label and the Cluster's `cluster.x-k8s.io/cluster-name` label, is owned by the Cluster, as above.
+- Any other template is shared by every Cluster of the class, so the ClusterClass owns it instead. This covers the `KairosConfigTemplate` named by the `KairosControlPlaneTemplate`, and a machine template named there when the class sets no `controlPlane.machineInfrastructure`. It is what Cluster API already does for the templates a class names directly: the template stays when a Cluster is deleted, is deleted with the ClusterClass, and `clusterctl move` carries it with the class. A Cluster owner reference that an earlier version set on such a template is left in place; with the class as a second owner, deleting the Cluster no longer deletes the template.
+- If the ClusterClass is in another namespace it cannot be an owner, because Kubernetes ignores an owner reference to another namespace. The template gets the `clusterctl.cluster.x-k8s.io/move` label instead, so `clusterctl move` still carries it, and the controller removes the Cluster's own owner reference from it so deleting the Cluster does not delete it.
+
+The controller reads the ClusterClass with `get` only, straight from the API server.
+
 ### KubeconfigReady condition
 
 Reports whether the workload-cluster kubeconfig Secret (`<cluster>-kubeconfig`) is present, controlled by this `KairosControlPlane`, and holds canonical content that CAPI core and this provider's own controllers can safely build a client from.

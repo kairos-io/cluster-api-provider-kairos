@@ -24,6 +24,7 @@ import (
 	"github.com/kairos-io/cluster-api-provider-kairos/internal/kubevirtenv"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -291,4 +292,40 @@ func expectControlPlaneMachineCloned(ctx context.Context, dc dynamic.Interface, 
 		_, err = dc.Resource(kvMachineGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		g.Expect(err).NotTo(HaveOccurred(), "KubevirtMachine %s/%s", namespace, name)
 	}).WithContext(ctx).WithTimeout(timeout).WithPolling(10 * time.Second).Should(Succeed())
+}
+
+// expectSharedConfigTemplateOwnedByClass checks the KairosConfigTemplate named
+// inside the KairosControlPlaneTemplate is owned by the ClusterClass, the only
+// owner that outlives every Cluster of the class (kairos-io/kairos#6336).
+func expectSharedConfigTemplateOwnedByClass(ctx context.Context, dc dynamic.Interface, namespace string, timeout time.Duration) {
+	Eventually(func(g Gomega) {
+		tmpl, err := dc.Resource(kairosConfigTemplateGVR).Namespace(namespace).Get(ctx, clusterClassControlPlane+"-config", metav1.GetOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		owners := []string{}
+		for _, o := range tmpl.GetOwnerReferences() {
+			owners = append(owners, o.Kind+"/"+o.Name)
+		}
+		_, _ = fmt.Fprintf(GinkgoWriter, "  KairosConfigTemplate owners: %v\n", owners)
+		g.Expect(owners).To(ContainElement("ClusterClass/" + clusterClassControlPlane))
+	}).WithContext(ctx).WithTimeout(timeout).WithPolling(5 * time.Second).Should(Succeed())
+}
+
+// deleteTopologyCluster deletes the Cluster and waits until it is gone, which
+// is after the garbage collector has had its turn at what the Cluster owned.
+func deleteTopologyCluster(ctx context.Context, dc dynamic.Interface, namespace, name string, timeout time.Duration) {
+	err := dc.Resource(clusterV1beta2GVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	Eventually(func(g Gomega) {
+		_, err := dc.Resource(clusterV1beta2GVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "Cluster %s/%s still exists (err=%v)", namespace, name, err)
+	}).WithContext(ctx).WithTimeout(timeout).WithPolling(10 * time.Second).Should(Succeed())
+}
+
+// expectSharedConfigTemplateSurvives checks the class's KairosConfigTemplate is
+// still there, and stays there, after a Cluster of the class was deleted.
+func expectSharedConfigTemplateSurvives(ctx context.Context, dc dynamic.Interface, namespace string) {
+	Consistently(func(g Gomega) {
+		_, err := dc.Resource(kairosConfigTemplateGVR).Namespace(namespace).Get(ctx, clusterClassControlPlane+"-config", metav1.GetOptions{})
+		g.Expect(err).NotTo(HaveOccurred(), "the ClusterClass's KairosConfigTemplate was deleted with the first Cluster")
+	}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(5 * time.Second).Should(Succeed())
 }
