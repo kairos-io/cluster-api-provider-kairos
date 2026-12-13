@@ -34,7 +34,12 @@ everything this provider owns moves because it is reachable from the Cluster:
   each Machine.
 - The infrastructure machine template and the `KairosConfigTemplate` that a
   `KairosControlPlane` references. **Since v0.1.4** the control plane makes the
-  Cluster an owner of both, which is what puts them in the graph.
+  Cluster an owner of both, which is what puts them in the graph. **Since
+  v0.3.2**, for a Cluster built from a ClusterClass, a template the topology
+  controller did not copy for that Cluster (such as the `KairosConfigTemplate`
+  named by the `KairosControlPlaneTemplate`) is owned by the ClusterClass
+  instead. `clusterctl move` carries a ClusterClass together with the objects
+  it owns.
 - The per-cluster Secrets this provider creates, each owned by the Cluster or by
   the `KairosControlPlane`: `<cluster>-kubeconfig`,
   `<cluster>-kubeconfig-push`, `<cluster>-control-plane-join-token` and
@@ -42,7 +47,10 @@ everything this provider owns moves because it is reachable from the Cluster:
 
 These CRDs carry no `clusterctl.cluster.x-k8s.io/move` label, and do not need
 one. `clusterctl` examines every CRD in the management cluster; the label only
-force-moves objects of a kind that are *not* reachable from a Cluster.
+force-moves objects of a kind that are *not* reachable from a Cluster. The one
+object the provider labels is a template shared by the Clusters of a
+ClusterClass in another namespace: that class cannot own it, so since v0.3.2
+the template gets the `clusterctl.cluster.x-k8s.io/move` label instead.
 
 ### Clusters created before v0.1.4
 
@@ -125,3 +133,6 @@ collects an object when all of its owners are gone, so deleting the last Cluster
 that owns a template deletes the template too. A template shared by several
 Clusters survives until the last of them is deleted. If you delete a Cluster and
 want to recreate it from the same manifests, apply the templates again as well.
+For a Cluster built from a ClusterClass, the templates its class shares are
+owned by the ClusterClass since v0.3.2, so deleting the Cluster leaves them in
+place.
