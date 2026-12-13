@@ -1,5 +1,39 @@
 # Upgrading Kairos CAPI Provider
 
+## v0.3.1 → v0.3.2
+
+Full release notes: [v0.3.2](release-notes/v0.3.2.md). Upgrade with
+`clusterctl upgrade` (both providers), or re-apply the flat manifest for
+v0.3.2. No CRD changes.
+
+### ClusterClass templates are owned by the ClusterClass
+
+For a Cluster built from a ClusterClass, a template the control plane
+references but the topology controller did not copy for that Cluster is now
+owned by the ClusterClass instead of the Cluster. That is the
+`KairosConfigTemplate` named by the `KairosControlPlaneTemplate`, and a
+machine template named there when the class sets no
+`controlPlane.machineInfrastructure`. Before, the first Cluster of the class
+was the template's only owner, so deleting that Cluster deleted the template
+and later Clusters of the class never got a control-plane Machine.
+
+**Required operator action: none**, when you upgrade with `clusterctl` or the
+flat manifest.
+
+- **RBAC managed by hand:** the control-plane controller needs `get` on
+  `clusterclasses` in the `cluster.x-k8s.io` group. Without it, the
+  `KairosControlPlane` of a Cluster built from a ClusterClass fails to
+  reconcile with a `forbidden` error.
+- **Existing templates:** a shared template that an earlier version gave a
+  single Cluster as owner gets the ClusterClass as a second owner on the next
+  reconcile, so deleting that Cluster no longer deletes it. A template that
+  was already deleted is not recreated; re-apply your ClusterClass manifests.
+- **ClusterClass in another namespace:** it cannot own the template, so the
+  template gets the `clusterctl.cluster.x-k8s.io/move` label instead and the
+  Cluster's owner reference is removed from it.
+- **Deleting a ClusterClass** now deletes these templates too, as it already
+  did for the templates the class names directly.
+
 ## v0.3.0 → v0.3.1
 
 Full release notes: [v0.3.1](release-notes/v0.3.1.md). Upgrade with

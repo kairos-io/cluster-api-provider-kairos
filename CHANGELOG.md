@@ -8,6 +8,33 @@ This project is pre-1.0. Alpha releases may include breaking changes; those are
 called out explicitly under **Breaking changes**. Per-scenario migration steps
 live in [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## [v0.3.2] - 2026-12-13
+
+A fix release for the v0.3 series. See the
+[v0.3.2 release notes](docs/release-notes/v0.3.2.md) and
+[docs/UPGRADING.md](docs/UPGRADING.md#v031--v032).
+
+### Fixed
+
+- **A ClusterClass owns the templates its Clusters share** (#263). The
+  `KairosConfigTemplate` named by a `KairosControlPlaneTemplate`, and a
+  machine template named there when the class sets no
+  `controlPlane.machineInfrastructure`, are now owned by the ClusterClass
+  instead of the first Cluster of the class, so deleting that Cluster no
+  longer deletes them. A template the topology controller copied for one
+  Cluster stays owned by that Cluster. With a ClusterClass in another
+  namespace, the template gets the `clusterctl.cluster.x-k8s.io/move` label
+  instead. Owner references on templates are written with an optimistic lock.
+
+### Changed
+
+- The control-plane controller's role gains `get` on `clusterclasses` (#263).
+- Building from source needs Go 1.26.7 or later (#258). The image is built
+  with Go 1.27.5 from a refreshed base image (#257).
+- Dependency updates: `golang.org/x/crypto` v0.61.0 (#262), `k8s.io/utils`
+  (#260), and, for tests only, Ginkgo v2.36.0 and Gomega v1.45.0 (#258,
+  #259).
+
 ## [v0.3.1] - 2026-12-11
 
 A fix release for the v0.3 series. See the
