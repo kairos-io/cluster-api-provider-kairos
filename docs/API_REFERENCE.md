@@ -417,7 +417,7 @@ The `namespace` field is not part of this reference. The namespace defaults to t
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `type` | `string` | No | `"RollingUpdate"` | Strategy type. Currently only `"RollingUpdate"` is accepted. |
+| `type` | `string` | No | `"RollingUpdate"` | `"RollingUpdate"` replaces outdated Machines. `"InPlace"` updates them where they are; see [In-place updates](#in-place-updates). |
 | `rollingUpdate` | `RollingUpdate` | No | None | Rolling update configuration. |
 
 #### RollingUpdate
@@ -425,6 +425,37 @@ The `namespace` field is not part of this reference. The namespace defaults to t
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `maxSurge` | `*int32` | No | Maximum number of machines that can be created above the desired count during a rollout. Defaults to `1` when unset. |
+
+#### In-place updates
+
+With `rolloutStrategy.type: InPlace`, outdated control-plane Machines are updated where they are,
+one at a time, a single control plane included. No spare machine and no Cluster API feature gate
+is needed.
+
+A Machine is outdated when it isn't on `spec.version`, or when the infrastructure machine template
+names another `spec.template.spec.osImage` than its infrastructure machine does. Only a new image
+changes what a Kairos node runs, so a version change needs a template whose `osImage` carries it;
+without one, `MachinesUpToDate` reports `InPlaceUpdateFailed`.
+
+For each Machine, the oldest first:
+1. It starts once every other control-plane Machine is Running with a node and, with more than
+   one replica, taking it down keeps etcd quorum.
+2. The Machine gets `controlplane.cluster.x-k8s.io/in-place-update`, which keeps the update to
+   one Machine across reconciles, and `cluster.x-k8s.io/skip-remediation`, so a health check
+   doesn't delete it while it reboots.
+3. Its infrastructure machine gets the template's `osImage`. The infrastructure provider installs
+   that image and reboots the node.
+4. It is done once the infrastructure machine reports the `OSImageUpToDate` condition `True` for
+   its current generation, its Node is Ready with a kubelet on `spec.version`, and, with more
+   than one replica, its etcd member has reported healthy since the update started. The Machine
+   then moves to `spec.version`, and both annotations are removed.
+
+An infrastructure machine that reports `OSImageUpToDate` with reason `UpgradeFailed` stops the
+rollout with `InPlaceUpdateFailed`; the other Machines are left as they are. While the rollout
+runs, `status.version` is the lowest Machine version, so Cluster API holds worker upgrades back.
+
+An infrastructure provider supports this by taking `spec.osImage` on its machines and templates,
+and reporting `OSImageUpToDate`. The Kairos fleet provider does.
 
 #### HAConfig
 
@@ -578,6 +609,8 @@ Reports whether every control-plane Machine runs `spec.version`.
 | `False` (Info) | `RollingOut` | Outdated Machines are being replaced, one at a time. A replacement is added and must register a Node before an outdated Machine is removed, and the rollout waits while any control-plane Machine is still being deleted. |
 | `False` (Warning) | `DistributionMismatch` | Control-plane Machines exist and `spec.distribution` does not match what they run, or they disagree, or none has a readable `KairosConfig`. Membership changes are held. Same reason as on `Ready`. |
 | `False` (Warning) | `UnsupportedDistribution` | Control-plane Machines exist and spec.distribution or the referenced `KairosConfigTemplate` is `kubeadm`. Membership changes are held. |
+| `False` (Info) | `InPlaceUpdating` | With the `InPlace` strategy, outdated Machines are being updated where they are, one at a time. The message names the Machine and what it waits for. |
+| `False` (Warning) | `InPlaceUpdateFailed` | With the `InPlace` strategy, a Machine's infrastructure reported its upgrade failed, or the template names no `osImage` to move a Machine to `spec.version` with. The remaining Machines are left unchanged. |
 | `False` (Warning) | `SingleNodeRolloutUnsupported` | A single-node control plane (`replicas: 1`) has a Machine whose version differs from `spec.version`. The Machine is left unchanged: it runs the whole cluster, so a replacement would start a separate, empty cluster. Set `spec.version` back to the version the Machine runs to clear the condition. |
 
 ### Workload cluster identity
