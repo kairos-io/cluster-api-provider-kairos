@@ -322,10 +322,26 @@ type KairosConfigTemplateReference struct {
 	Name string `json:"name"`
 }
 
+const (
+	// RollingUpdateStrategyType replaces outdated control-plane machines, adding a
+	// new machine before removing an old one.
+	RollingUpdateStrategyType = "RollingUpdate"
+
+	// InPlaceStrategyType updates outdated control-plane machines where they are,
+	// one at a time, a single control plane included, with no spare machine. The
+	// new machine template's spec.template.spec.osImage is set on each machine's
+	// infrastructure machine, which installs that Kairos image and reboots; the
+	// machine is up to date once its infrastructure reports the OSImageUpToDate
+	// condition and its node is Ready on spec.version. Infrastructure providers
+	// that do not support osImage leave the Kubernetes version where it is.
+	InPlaceStrategyType = "InPlace"
+)
+
 // RolloutStrategy defines the strategy for rolling out updates
 type RolloutStrategy struct {
-	// Type is the type of rollout strategy
-	// +kubebuilder:validation:Enum=RollingUpdate
+	// Type is the type of rollout strategy: RollingUpdate replaces machines,
+	// InPlace updates them where they are.
+	// +kubebuilder:validation:Enum=RollingUpdate;InPlace
 	// +kubebuilder:default=RollingUpdate
 	Type string `json:"type,omitempty"`
 
