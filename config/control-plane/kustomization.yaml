@@ -78,6 +78,28 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/args/-
         value: --controllers=control-plane
+  # Scope the webhook Service to this provider's pods. The bootstrap and
+  # control-plane managers share the control-plane: controller-manager pod
+  # label, so with both installed in one management cluster a selector on that
+  # label alone matches either Deployment's pods. Adding the provider label to
+  # the pod template and the Service selector keeps admission traffic on this
+  # overlay's own manager. Deployment.spec.selector.matchLabels is left as
+  # {control-plane: controller-manager}: it is immutable, and changing it
+  # would make clusterctl upgrade fail on existing installs.
+  - target:
+      kind: Deployment
+      name: controller-manager
+    patch: |-
+      - op: add
+        path: /spec/template/metadata/labels/cluster.x-k8s.io~1provider
+        value: control-plane-kairos-io
+  - target:
+      kind: Service
+      name: webhook-service
+    patch: |-
+      - op: add
+        path: /spec/selector/cluster.x-k8s.io~1provider
+        value: control-plane-kairos-io
 
 # Wire CRD-typed cross-references that Kustomize's built-in nameReference
 # transformer doesn't know about, scoped to THIS overlay's namespace so
