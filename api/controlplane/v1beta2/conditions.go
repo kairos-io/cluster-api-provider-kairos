@@ -55,7 +55,10 @@ const (
 	// spec.version. True when none is outdated. False(Info, RollingOutReason)
 	// while outdated machines are being replaced one at a time; False(Warning,
 	// SingleNodeRolloutUnsupportedReason) when a single-node control plane has
-	// an outdated machine, which is left unchanged rather than replaced.
+	// an outdated machine, which is left unchanged rather than replaced. With the
+	// InPlace rollout strategy, False(Info, InPlaceUpdatingReason) while machines
+	// are updated in place one at a time, and False(Warning,
+	// InPlaceUpdateFailedReason) when one could not be.
 	// False(Warning, DistributionMismatchReason or UnsupportedDistributionReason)
 	// while control-plane Machines exist and membership changes are held because
 	// of the distribution (ADR 0016). updatedReplicas still counts by version
@@ -142,6 +145,18 @@ const (
 	// start a separate, empty cluster, and removing the original afterwards would
 	// destroy everything the cluster held.
 	SingleNodeRolloutUnsupportedReason = "SingleNodeRolloutUnsupported"
+
+	// InPlaceUpdatingReason is the False(Info) reason for MachinesUpToDateCondition
+	// while outdated control-plane machines are updated in place, one at a time.
+	InPlaceUpdatingReason = "InPlaceUpdating"
+
+	// InPlaceUpdateFailedReason is the False(Warning) reason for
+	// MachinesUpToDateCondition when a control-plane machine could not be updated
+	// in place: its infrastructure reported the OS image upgrade failed, a
+	// progress deadline passed, or the template's osImage version does not
+	// change. The rollout stops there, and the remaining machines are left
+	// unchanged. The skip-remediation the KCP added is removed.
+	InPlaceUpdateFailedReason = "InPlaceUpdateFailed"
 
 	// WaitingForNodePushReason is the False reason for KubeconfigReadyCondition
 	// while the workload-cluster kubeconfig Secret has not yet been observed

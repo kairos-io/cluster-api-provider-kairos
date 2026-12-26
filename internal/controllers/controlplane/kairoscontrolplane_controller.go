@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -644,6 +646,19 @@ func (r *KairosControlPlaneReconciler) reconcileMachines(ctx context.Context, lo
 	// The control-plane Machines reconcileDistribution listed this reconcile.
 	machines := guard.machines
 
+	// ADR 0018 D3.9 and D3.10: a hold, a freeze or a leave in progress returns
+	// before the in-place path below, but the failure, deadline and release of
+	// an in-place update must still run. They start and finish nothing.
+	inPlaceReached := false
+	defer func() {
+		if inPlaceReached {
+			return
+		}
+		if err := r.releaseHeldInPlace(ctx, log, kcp, machines); err != nil && retErr == nil {
+			retErr = err
+		}
+	}()
+
 	// Sort machines by creation timestamp (oldest first) for stable operations.
 	// Names carry no order (ADR 0015 PR-4).
 	sortMachinesOldestFirst(machines)
@@ -808,8 +823,42 @@ func (r *KairosControlPlaneReconciler) reconcileMachines(ctx context.Context, lo
 	}
 
 	plan := rolloutPlan{desiredReplicas: desiredReplicas, maxSurge: maxSurge}
+	inPlaceReached = true
+	// With the InPlace strategy a machine is also outdated when the template names
+	// another OS image than its infrastructure machine runs.
+	inPlace := inPlaceStrategy(kcp)
+	var desiredImage map[string]interface{}
+	if inPlace {
+		if desiredImage, err = r.desiredOSImage(ctx, kcp); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		// The strategy was switched away from InPlace, possibly mid-update: no
+		// replacement starts while a machine is still rebooting (ADR 0018 D3.8).
+		unsettled, err := r.settleInPlaceMarks(ctx, log, machines)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(unsettled) > 0 {
+			conditions.MarkFalse(kcp, controlplanev1beta2.MachinesUpToDateCondition,
+				controlplanev1beta2.InPlaceUpdatingReason, clusterv1.ConditionSeverityInfo,
+				"waiting for the in-place update of %s to settle before rolling out", strings.Join(unsettled, ", "))
+			return ctrl.Result{RequeueAfter: inPlaceRequeueAfter}, nil
+		}
+	}
 	for _, machine := range machines {
-		if r.machineMatchesVersion(machine, kcp.Spec.Version) {
+		upToDate := r.machineMatchesVersion(machine, kcp.Spec.Version)
+		// A machine being deleted is never updated in place, and its
+		// infrastructure machine may already be gone. A machine an update was
+		// started on stays in flight until that update finishes (ADR 0018 D3.1).
+		if inPlace && machine.DeletionTimestamp.IsZero() {
+			outdated, err := r.outdatedInPlace(ctx, kcp, machine, desiredImage)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			upToDate = !outdated && !inPlaceInFlight(machine)
+		}
+		if upToDate {
 			plan.updated++
 			if machine.Status.NodeRef.IsDefined() {
 				plan.updatedJoined++
@@ -823,6 +872,9 @@ func (r *KairosControlPlaneReconciler) reconcileMachines(ctx context.Context, lo
 	// it always returns: the scale paths below do not wait for a replacement to
 	// join, so falling through to them would remove a member early.
 	if len(plan.outdated) > 0 {
+		if inPlace {
+			return r.reconcileInPlaceRollout(ctx, log, kcp, cluster, machines, plan, desiredImage)
+		}
 		return r.reconcileRollout(ctx, log, kcp, cluster, guard, machines, plan)
 	}
 	conditions.MarkTrue(kcp, controlplanev1beta2.MachinesUpToDateCondition)
@@ -1283,7 +1335,8 @@ func (r *KairosControlPlaneReconciler) createControlPlaneMachineNamed(ctx contex
 	return machine, nil
 }
 
-func (r *KairosControlPlaneReconciler) createInfrastructureMachine(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, cluster *clusterv1.Cluster, machineName string) (client.Object, error) {
+// machineInfraTemplate resolves the KCP's infrastructure machine template.
+func (r *KairosControlPlaneReconciler) machineInfraTemplate(ctx context.Context, kcp *controlplanev1beta2.KairosControlPlane) (*unstructured.Unstructured, error) {
 	infraRef := kcp.Spec.MachineTemplate.ResolvedInfrastructureRef()
 
 	// The namespace handling below is legacy-only, and that is not a
@@ -1314,10 +1367,15 @@ func (r *KairosControlPlaneReconciler) createInfrastructureMachine(ctx context.C
 	// Resolve the reference to the template object. Which spec field it came
 	// from decides how: the v1beta2 form has no version, so the version is
 	// looked up from the referenced CRD's contract labels.
-	templateObj, err := r.resolveInfraTemplate(ctx, kcp, infraRef)
+	return r.resolveInfraTemplate(ctx, kcp, infraRef)
+}
+
+func (r *KairosControlPlaneReconciler) createInfrastructureMachine(ctx context.Context, log logr.Logger, kcp *controlplanev1beta2.KairosControlPlane, cluster *clusterv1.Cluster, machineName string) (client.Object, error) {
+	templateObj, err := r.machineInfraTemplate(ctx, kcp)
 	if err != nil {
 		return nil, err
 	}
+	infraRef := kcp.Spec.MachineTemplate.ResolvedInfrastructureRef()
 
 	// Same metadata the Machine gets, from the same two helpers, so the pair
 	// cannot drift apart again.
@@ -1489,6 +1547,16 @@ func (r *KairosControlPlaneReconciler) updateStatus(ctx context.Context, log log
 
 	kcp.Status.Replicas = int32(len(machines))
 
+	// With the InPlace strategy a machine on spec.version can still be outdated:
+	// being updated, or on another image than the template names. A template
+	// that cannot be read counts every machine as not updated.
+	inPlace := inPlaceStrategy(kcp)
+	var desiredImage map[string]interface{}
+	var desiredImageErr error
+	if inPlace {
+		desiredImage, desiredImageErr = r.desiredOSImage(ctx, kcp)
+	}
+
 	readyReplicas := int32(0)
 	updatedReplicas := int32(0)
 	availableReplicas := int32(0)
@@ -1499,7 +1567,8 @@ func (r *KairosControlPlaneReconciler) updateStatus(ctx context.Context, log log
 		}
 
 		// Check if machine is updated (matches desired version)
-		if machine.Spec.Version != "" && machine.Spec.Version == kcp.Spec.Version {
+		if machine.Spec.Version != "" && machine.Spec.Version == kcp.Spec.Version &&
+			(!inPlace || (desiredImageErr == nil && r.inPlaceUpToDate(ctx, kcp, machine, desiredImage))) {
 			updatedReplicas++
 		}
 
@@ -1546,7 +1615,13 @@ func (r *KairosControlPlaneReconciler) updateStatus(ctx context.Context, log log
 	// so reflect spec.version as soon as a member is ready; leaving it empty while
 	// no member is ready correctly reads as "not yet stable".
 	if readyReplicas > 0 {
-		kcp.Status.Version = kcp.Spec.Version
+		if !inPlace {
+			kcp.Status.Version = kcp.Spec.Version
+		} else if lowest, ok := lowestMachineVersion(machines); ok {
+			kcp.Status.Version = lowest
+		}
+		// Otherwise a machine's version cannot be read, and it could be the
+		// lowest: status.version keeps what it last reported.
 	}
 
 	selector := labels.SelectorFromSet(map[string]string{
