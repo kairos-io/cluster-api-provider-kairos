@@ -152,8 +152,10 @@ const (
 
 	// InPlaceUpdateFailedReason is the False(Warning) reason for
 	// MachinesUpToDateCondition when a control-plane machine could not be updated
-	// in place: its infrastructure reported the OS image upgrade failed. The
-	// rollout stops there, and the remaining machines are left unchanged.
+	// in place: its infrastructure reported the OS image upgrade failed, a
+	// progress deadline passed, or the template's osImage version does not
+	// change. The rollout stops there, and the remaining machines are left
+	// unchanged. The skip-remediation the KCP added is removed.
 	InPlaceUpdateFailedReason = "InPlaceUpdateFailed"
 
 	// WaitingForNodePushReason is the False reason for KubeconfigReadyCondition
