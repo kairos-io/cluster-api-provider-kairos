@@ -398,9 +398,12 @@ spec:
                     type: object
                   type:
                     default: RollingUpdate
-                    description: Type is the type of rollout strategy
+                    description: |-
+                      Type is the type of rollout strategy: RollingUpdate replaces machines,
+                      InPlace updates them where they are.
                     enum:
                     - RollingUpdate
+                    - InPlace
                     type: string
                 type: object
               sshFallback:
